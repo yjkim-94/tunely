@@ -1,7 +1,7 @@
-import sys, unittest
+import re, sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'agent'))
-from loudness import compute_gain, parse_loudnorm
+from loudness import compute_gain, parse_ebur128, plan_encode
 
 
 class GainTest(unittest.TestCase):
@@ -20,10 +20,50 @@ class GainTest(unittest.TestCase):
         self.assertEqual(compute_gain(-5, 0.0), -9.0)      # cuts are never limited
 
     def test_parse(self):
-        out = 'noise\n{\n "input_i" : "-17.52",\n "input_tp" : "-2.10",\n "input_lra" : "5"\n}\n'
-        self.assertEqual(parse_loudnorm(out), (-17.52, -2.10))
-        self.assertIsNone(parse_loudnorm('{"input_i":"-inf","input_tp":"-inf"}'))
-        self.assertIsNone(parse_loudnorm('no json'))
+        self.assertEqual(parse_ebur128(EBUR), (-31.8, -28.1))
+        self.assertIsNone(parse_ebur128(re.sub(r'I:(\s+)-31.8', r'I:\1-inf', EBUR)))
+        self.assertIsNone(parse_ebur128(re.sub(r'I:(\s+)-31.8', r'I:\1-80.0', EBUR)))
+        self.assertIsNone(parse_ebur128(re.sub(r'Peak:(\s+)-28.1', r'Peak:\1-inf', EBUR)))
+        self.assertIsNone(parse_ebur128('no summary here'))
+
+
+class PlanTest(unittest.TestCase):
+    def test_copy_small_gain_keeps_original(self):
+        p = plan_encode(True, 2.9)
+        self.assertEqual((p['apply_gain'], p['reencode'], p['codec_args'], p['filter_args'], p['source_codec']),
+                         (False, False, ['-c:a', 'copy'], [], 'aac'))
+
+    def test_copy_threshold_reencodes(self):
+        for g in (3.0, -3.0, -8.5):
+            p = plan_encode(True, g)
+            self.assertTrue(p['reencode'])
+            self.assertEqual(p['codec_args'], ['-c:a', 'aac', '-b:a', '192k'])
+            self.assertEqual(p['filter_args'], ['-af', f'volume={g:g}dB'])
+            self.assertEqual(p['source_codec'], 'aac+vol')
+            self.assertLessEqual(len(p['source_codec']), 20)
+
+    def test_copy_without_gain(self):
+        p = plan_encode(True, None)
+        self.assertEqual((p['reencode'], p['codec_args'], p['source_codec']), (False, ['-c:a', 'copy'], 'aac'))
+
+    def test_reencode_path(self):
+        p = plan_encode(False, 0.1)
+        self.assertEqual((p['reencode'], p['filter_args'], p['codec_args'], p['source_codec']),
+                         (True, ['-af', 'volume=0.1dB'], ['-c:a', 'aac', '-q:a', '1'], None))
+        self.assertEqual(plan_encode(False, 0.0)['filter_args'], [])
+        self.assertEqual(plan_encode(False, None)['filter_args'], [])
+        self.assertTrue(plan_encode(False, None)['reencode'])
+
+
+EBUR = (
+    "size=N/A time=00:00:04.90 bitrate=N/A speed= 223x    \n"
+    "[Parsed_ebur128_0 @ 0x55f1b948c100] Summary:\n\n"
+    "  Integrated loudness:\n    I:         -31.8 LUFS\n    Threshold: -41.8 LUFS\n\n"
+    "  Loudness range:\n    LRA:         0.0 LU\n    Threshold: -51.8 LUFS\n"
+    "    LRA low:   -31.8 LUFS\n    LRA high:  -31.8 LUFS\n\n"
+    "  True peak:\n    Peak:      -28.1 dBFS\n"
+    "size=N/A time=00:00:04.99 bitrate=N/A speed= 220x\n"
+).replace('    ', '\t')
 
 
 if __name__ == '__main__':

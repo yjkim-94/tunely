@@ -9,7 +9,7 @@ import os, re, shutil, socket, subprocess, sys, tempfile, time, unicodedata
 from pathlib import Path
 import requests, yt_dlp
 from dotenv import load_dotenv
-from loudness import COPY_GAIN_DB, MAX_MEASURE_SECONDS, TARGET_LUFS, TP_CEILING, compute_gain, parse_loudnorm
+from loudness import MAX_MEASURE_SECONDS, compute_gain, parse_ebur128, plan_encode
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -165,17 +165,19 @@ def loudness_outline(audio, duration, report, n=600):
     return [round(v / top * 100) for v in levels[:1000]]
 
 
-def measure_gain(source, duration):
+def measure_gain(source, duration, report):
     """Gain (dB) that brings the source to -14 LUFS, or None (disabled, too long, or measuring failed)."""
     if not NORMALIZE or not duration or duration > MAX_MEASURE_SECONDS:
         return None
+    report('음량 측정', None, True)
     try:
+        # ebur128 is much faster than loudnorm (no 192 kHz upsampling); framelog=quiet keeps stderr small.
         r = subprocess.run([ffmpeg(), '-nostdin', '-hide_banner', '-nostats', '-i', str(source), '-vn', '-af',
-                            f'loudnorm=I={TARGET_LUFS:g}:TP={TP_CEILING:g}:LRA=11:print_format=json',
-                            '-f', 'null', '-'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=900)
+                            'ebur128=peak=true:framelog=quiet', '-f', 'null', '-'],
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=900)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    measured = parse_loudnorm(r.stderr) if r.returncode == 0 else None
+    measured = parse_ebur128(r.stderr) if r.returncode == 0 else None
     return compute_gain(*measured) if measured else None
 
 
@@ -242,10 +244,9 @@ def process(job, folder):
         source = Path(y.prepare_filename(info))
 
     copy = (info.get('acodec') or '').startswith(('mp4a', 'aac'))
-    report('음량 측정', None, True)
-    gain = measure_gain(source, info.get('duration') or job.get('duration') or 0)
-    apply_gain = gain is not None and abs(gain) >= (COPY_GAIN_DB if copy else 0.1)
-    reencode = not copy or apply_gain
+    gain = measure_gain(source, info.get('duration') or job.get('duration') or 0, report)
+    plan = plan_encode(copy, gain)
+    apply_gain, reencode = plan['apply_gain'], plan['reencode']
     stage = 'M4A 변환' if reencode else 'M4A 정리'
     if apply_gain:
         note = f'음량 {gain:+.1f}dB 보정(-14 LUFS)' + (' · AAC 재인코딩' if copy else '')
@@ -255,13 +256,11 @@ def process(job, folder):
         note = f'음량 차이 {gain:+.1f}dB(보정 생략)'
     report(stage, 0, True, note if reencode else f'원본이 AAC라 재인코딩 없이 복사 · {note}')
     audio = folder / 'audio.m4a'
-    codec = ['-c:a', 'aac', '-q:a', '1'] if not copy else ['-c:a', 'aac', '-b:a', '192k'] if apply_gain else ['-c:a', 'copy']
-    gain_filter = ['-af', f'volume={gain:g}dB'] if apply_gain else []
     total_us = (info.get('duration') or job.get('duration') or 0) * 1_000_000
     started = time.monotonic()
     # -progress pipe:1 prints key=value lines; out_time_us is how far FFmpeg has written.
     proc = subprocess.Popen([ffmpeg(), '-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats',
-                             '-progress', 'pipe:1', '-y', '-i', str(source), '-vn', *gain_filter, *codec,
+                             '-progress', 'pipe:1', '-y', '-i', str(source), '-vn', *plan['filter_args'], *plan['codec_args'],
                              '-movflags', '+faststart', str(audio)],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
     for raw in proc.stdout:
@@ -308,7 +307,7 @@ def process(job, folder):
                                   'peaks': peaks,
                                   # 'aac' = YouTube's AAC stream copied as is; 'aac+vol' = AAC re-encoded with gain
                                   # (no 'AAC 원본' badge); otherwise the codec we converted from.
-                                  'source_codec': ('aac+vol' if apply_gain else 'aac') if copy else (info.get('acodec') or 'unknown').split('.')[0][:20]})
+                                  'source_codec': plan['source_codec'] or (info.get('acodec') or 'unknown').split('.')[0][:20]})
     return size, parts
 
 
