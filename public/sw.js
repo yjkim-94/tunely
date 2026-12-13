@@ -1,4 +1,5 @@
 const CACHE = "tunely-v4";
+const BUILD_ID = "dev";
 const FONT_CACHE = "tunely-fonts-v1";
 self.addEventListener("install", (e) =>
   e.waitUntil(
@@ -50,16 +51,35 @@ self.addEventListener("fetch", (e) => {
   )
     return;
   if (e.request.mode === "navigate") {
+    // Network and a 3 s timer race: a slow or failing server shows the cached app shell instead
+    // of a blank wait (the app itself works offline). Without a cache the network answer wins.
+    const net = fetch(e.request).then((r) => {
+      if (r.ok) {
+        const copy = r.clone();
+        caches.open(CACHE).then((c) => c.put("/", copy));
+      }
+      return r;
+    });
+    e.waitUntil(net.catch(() => {}));
     e.respondWith(
-      fetch(e.request)
-        .then((r) => {
-          if (r.ok) {
-            const copy = r.clone();
-            caches.open(CACHE).then((c) => c.put("/", copy));
-          }
-          return r;
-        })
-        .catch(() => caches.match("/")),
+      (async () => {
+        let r = null;
+        try {
+          r = await Promise.race([
+            net,
+            new Promise((res) => setTimeout(() => res(null), 3000)),
+          ]);
+        } catch {}
+        if (r && r.ok) return r;
+        const hit = await caches.match("/");
+        if (hit) return hit;
+        if (r) return r;
+        try {
+          return await net;
+        } catch {
+          return Response.error();
+        }
+      })(),
     );
     return;
   }
@@ -104,4 +124,12 @@ self.addEventListener("notificationclick", (e) => {
         return open ? open.focus() : self.clients.openWindow("/");
       }),
   );
+});
+
+// The app asks a waiting worker to take over (toast "새 버전이 있어요" -> "다시 열기").
+self.addEventListener("message", (e) => {
+  if (!e.data) return;
+  if (e.data.type === "SKIP_WAITING") self.skipWaiting();
+  else if (e.data.type === "VERSION" && e.source)
+    e.source.postMessage({ type: "VERSION", build: BUILD_ID });
 });

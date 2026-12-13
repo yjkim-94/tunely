@@ -21,7 +21,8 @@ export type Track = {
   peaks?: number[];
   added: number;
 };
-export type Part = { track: string; index: number; blob: Blob };
+/** `job` ties a chunk to the server job it came from, so chunks of different uploads never mix (older chunks have none). */
+export type Part = { track: string; index: number; blob: Blob; job?: string };
 /** Play statistics live in their own table so `tracks` records (and their audio Blobs) are never rewritten. */
 export type Play = { id: string; count: number; last: number };
 export type Playlist = { id: string; name: string; tracks: string[] };
@@ -85,4 +86,41 @@ export async function removeTracks(ids: string[]) {
       });
     },
   );
+}
+
+/**
+ * Delete the chunks of videos that have no `tracks` record. The check happens inside the same
+ * rw transaction as the delete; if reading `tracks` fails nothing is deleted. A saved song's
+ * chunks are never touched. Returns the video ids whose chunks were removed.
+ */
+export async function dropOrphanParts(videoIds: string[]): Promise<string[]> {
+  if (!videoIds.length) return [];
+  return db.transaction("rw", db.tracks, db.parts, async () => {
+    const dropped: string[] = [];
+    for (const id of videoIds) {
+      if (await db.tracks.get(id)) continue;
+      await db.parts.where("track").equals(id).delete();
+      dropped.push(id);
+    }
+    return dropped;
+  });
+}
+/**
+ * Before receiving a long file: chunks left by another job (or by an older app version, which
+ * stored no `job`) are removed, but only while the song itself is not saved (checked in the same
+ * transaction). Chunks of this job stay so an interrupted download can continue.
+ */
+export async function resetStaleParts(videoId: string, job: string) {
+  await db.transaction("rw", db.tracks, db.parts, async () => {
+    if (await db.tracks.get(videoId)) return;
+    const mine = db.parts.where("track").equals(videoId);
+    if (await mine.clone().filter((p) => p.job !== job).count())
+      await mine.delete();
+  });
+}
+/** Startup cleanup: chunks of videos that are neither saved nor in the server queue (`keep`). */
+export async function cleanOrphanParts(keep: Set<string>) {
+  const ids = (await db.parts.orderBy("track").uniqueKeys()).map(String);
+  const stale = ids.filter((id) => !keep.has(id));
+  return dropOrphanParts(stale);
 }
