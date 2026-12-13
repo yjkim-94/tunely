@@ -49,6 +49,16 @@ class ApiHardeningTest(unittest.TestCase):
             self.assertEqual(r.status_code, 200)
             self.assertEqual([c for c in fake.calls if c[0] == 'PATCH'][0][2]['json'], {'parts': 3, 'size': size})
 
+    def test_claim_is_gated_by_budget(self):
+        claim=[{'id':JOB,'video_id':'QfzmglQwSCk','title':'t','artist':'a','duration':1,'thumbnail':None}]
+        for held,expect in [(800*MB,True),(700*MB,False)]:   # 900MB budget - 100MB margin = 800MB
+            fake=FakeSupabase(existing=[{'id':'x','size':held}],claim=claim)
+            with patch('api.index.sb',fake):
+                r=self.c.post('/api/agent/claim',headers=AGENT|{'X-Agent-Version':'2'}).json()
+            self.assertEqual(r['job'] is None,expect)
+            self.assertEqual('/rest/v1/rpc/claim_job' in [c[1] for c in fake.calls],not expect)
+            self.assertIn(('POST','/rest/v1/agents'),[c[:2] for c in fake.calls])   # PC still shows online
+
     # C2
     def test_cleanup_removes_orphan_folders_only(self):
         removed = []

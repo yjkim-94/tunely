@@ -10,8 +10,9 @@ from pathlib import Path
 import requests, yt_dlp
 from dotenv import load_dotenv
 from loudness import MAX_MEASURE_SECONDS, compute_gain, parse_ebur128, plan_encode
-from pacing import (BOT_FAIL_MESSAGE, HEARTBEAT_POLL, STORAGE_FULL_WAIT, THUMB_MAX_BYTES, bot_check_action, fail_message,
-                    heartbeat_due, idle_interval, is_bot_check, retry_delay, safe_thumbnail_url, should_retry)
+from pacing import (BOT_FAIL_MESSAGE, HEARTBEAT_POLL, THUMB_MAX_BYTES, bot_check_action, fail_message,
+                    heartbeat_due, idle_interval, is_bot_check, load_state, retry_delay, safe_thumbnail_url, save_state,
+                    should_retry, storage_full_wait)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -428,11 +429,16 @@ def main():
     empty = 0                          # consecutive empty claims (idle polling backs off 5 -> 15 s)
     last_check = time.monotonic()      # the launcher just updated everything
     last_forced = 0.0
-    paused_until = 0.0                 # monotonic time before which no new job is taken
-    bot_counts = {}                    # job id -> consecutive YouTube bot checks
+    state_file = CACHE_ROOT / 'agent-state.json'
+    saved = load_state(state_file)
+    paused_until = saved['pause_until']    # wall clock (epoch): no new job is taken before it; survives restarts
+    bot_counts = saved['bot_counts']       # job id -> consecutive YouTube bot checks
+    full_count = 0                         # consecutive 507s (storage back-off 5/10/20/30 min)
+    if paused_until > time.time():
+        log(f'  이전에 쉬기로 한 시간이 남아 있어요(약 {int(paused_until - time.time()) // 60}분).')
     while True:
-        if time.monotonic() < paused_until:
-            time.sleep(min(30, paused_until - time.monotonic()))
+        if time.time() < paused_until:
+            time.sleep(max(1, min(30, paused_until - time.time())))
             continue
         try:
             job = call('claim').get('job')
@@ -461,16 +467,20 @@ def main():
         try:
             size, parts = process(job, folder)
             bot_counts.pop(job['id'], None)
+            full_count = 0
+            save_state(state_file, paused_until, bot_counts)
             log(f'  완료 · {size / 1024 / 1024:.1f} MB · {parts}개 조각 업로드')
         except StorageFull:
             # Not a failure: put the job back and wait for the phone to receive (and thereby free) songs.
             log('  서버 임시 공간이 가득 찼어요. iPhone에서 앱을 열어 받은 곡이 정리되면 이어서 처리돼요.')
-            log(f'  이 곡은 대기열로 되돌리고 {STORAGE_FULL_WAIT // 60}분 뒤에 다시 시도합니다.')
+            full_count += 1
+            wait = storage_full_wait(full_count)
+            log(f'  이 곡은 대기열로 되돌리고 {wait // 60}분 뒤에 다시 시도합니다.')
             try:
                 call(f'jobs/{job["id"]}/requeue', retry=True)
             except Exception:
                 pass
-            paused_until = time.monotonic() + STORAGE_FULL_WAIT
+            paused_until = time.time() + wait
         except CancelledAfterRetry:
             log('  재시도 중 서버가 작업을 받지 않았어요(이미 처리됐거나 취소된 작업일 수 있음).')
         except Cancelled:
@@ -489,10 +499,11 @@ def main():
             if is_bot_check(str(e)):
                 bot_counts[job['id']] = bot_counts.get(job['id'], 0) + 1
                 action, pause = bot_check_action(bot_counts[job['id']])
-                paused_until = time.monotonic() + pause
+                paused_until = time.time() + pause
                 log(f'  YouTube가 봇 확인을 요구했어요({bot_counts[job["id"]]}번째). 새 작업을 {pause // 60}분 쉽니다.')
                 if not COOKIES_FILE:
                     log('  해결: 브라우저에서 내보낸 cookies.txt 경로를 agent/.env의 COOKIES_FILE에 지정하세요.')
+                save_state(state_file, paused_until, bot_counts)
                 if action == 'requeue':
                     try:
                         call(f'jobs/{job["id"]}/requeue', retry=True)
@@ -501,6 +512,7 @@ def main():
                         pass
                     continue
                 bot_counts.pop(job['id'], None)
+                save_state(state_file, paused_until, bot_counts)
                 detail = BOT_FAIL_MESSAGE
                 prefix = ''
             msg = fail_message(prefix, detail)

@@ -212,6 +212,7 @@ QUEUED_DAYS=30    # by created_at
 LOG_DAYS=7        # playback_logs, by created_at
 SIGN_BATCH=200
 TRANSFER_BUDGET=900*1024*1024   # Supabase free plan Storage is 1GB; keep headroom for covers and metadata
+CLAIM_MARGIN=100*1024*1024   # claim stops this far below the budget
 BUDGET_FULL='서버 임시 공간이 가득 찼어요. iPhone에서 앱을 열어 받은 곡이 정리되면 이어서 처리돼요.'
 
 def over_budget(used,size,budget=TRANSFER_BUDGET):
@@ -372,6 +373,9 @@ async def agent_job(id,status='processing'):
 @app.post('/api/agent/claim')
 async def claim(request:Request,_=Depends(agent)):
     await touch_agent(request)   # idle polling keeps the PC "online" too
+    # Do not hand out work while the temporary space is (nearly) full: the upload would only be refused (507).
+    held=await sb('GET','/rest/v1/jobs',params={'select':'id,size','status':'in.(ready,processing)','size':'not.is.null'})
+    if sum(int(r.get('size') or 0) for r in held or [])>=TRANSFER_BUDGET-CLAIM_MARGIN: return {'job':None}
     rows=await sb('POST','/rest/v1/rpc/claim_job',json={'agent':agent_name(request)})
     if not rows: return {'job':None}
     job=rows[0]
@@ -556,6 +560,7 @@ async def notify(message):
                 except (httpx.HTTPError,asyncio.TimeoutError) as e:
                     print('push error',type(e).__name__,file=sys.stderr,flush=True); continue
                 if r.status_code in (403,404,410):   # 403: the VAPID key changed since this device subscribed
+                    print('push: removing subscription',r.status_code,r.text[:200],file=sys.stderr,flush=True)
                     await sb('DELETE','/rest/v1/push_subscriptions',params={'endpoint':'eq.'+sub['endpoint']})
                 elif r.status_code>=400: print('push',r.status_code,r.text[:200],file=sys.stderr,flush=True)
                 else: sent+=1

@@ -39,13 +39,18 @@ def fail_message(prefix, text):
 
 
 # --- Server storage budget (HTTP 507 from /uploads) -------------------------------------------
-STORAGE_FULL_WAIT = 300       # seconds to wait before taking work again after a 507
+STORAGE_FULL_WAITS = (300, 600, 1200, 1800)   # 5, 10, 20, then 30 minutes between tries
+
+
+def storage_full_wait(count):
+    """Seconds to rest after the `count`-th (1-based) consecutive 507."""
+    return STORAGE_FULL_WAITS[min(max(count, 1), len(STORAGE_FULL_WAITS)) - 1]
 
 
 # --- YouTube "confirm you're not a bot" ----------------------------------------------------------
 BOT_PAUSE = 1800              # seconds without taking new jobs after a bot check
 BOT_FAIL_AFTER = 3            # the same job hitting it this many times in a row is failed
-BOT_MARKERS = ('sign in to confirm', 'not a bot', "you're not a robot")
+BOT_MARKERS = ("confirm you're not a bot", 'not a bot', "you're not a robot")   # NOT "sign in to confirm your age"
 BOT_FAIL_MESSAGE = ('YouTube가 봇 확인을 요구해요. PC의 agent/.env에 COOKIES_FILE'
                     '(브라우저에서 내보낸 cookies.txt)을 지정하면 해결될 수 있어요.')
 
@@ -77,3 +82,24 @@ def safe_thumbnail_url(url):
     except ValueError:
         return None
     return url if any(host == h or host.endswith('.' + h) for h in THUMB_HOSTS) else None
+
+
+# --- Small state file (bot-check counts and pause survive an agent restart) ----------------------
+def load_state(path):
+    """{'pause_until': epoch seconds, 'bot_counts': {job id: n}}; a missing or corrupt file gives an empty state."""
+    import json
+    try:
+        d = json.loads(open(path, encoding='utf-8').read())
+        counts = {str(k): int(v) for k, v in (d.get('bot_counts') or {}).items() if int(v) > 0}
+        return {'pause_until': float(d.get('pause_until') or 0), 'bot_counts': counts}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {'pause_until': 0.0, 'bot_counts': {}}
+
+
+def save_state(path, pause_until, bot_counts):
+    import json
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'pause_until': pause_until, 'bot_counts': bot_counts}), encoding='utf-8')
+    except OSError:
+        pass
