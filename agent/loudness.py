@@ -45,7 +45,7 @@ def plan_encode(copy, gain):
     """Pure decision: how to run the final ffmpeg step for a source.
 
     copy: source is already AAC. gain: dB from compute_gain, or None.
-    Returns dict(apply_gain, reencode, filter_args, codec_args, aac_codec).
+    Returns dict(apply_gain, reencode, filter_args, codec_args, source_codec).
     """
     apply_gain = gain is not None and abs(gain) >= (COPY_GAIN_DB if copy else MIN_GAIN_DB)
     if not copy:
