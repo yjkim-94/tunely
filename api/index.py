@@ -401,11 +401,12 @@ async def cleanup(request:Request):
         seen.update(ids)
         for i in range(0,len(ids),50):
             batch=ids[i:i+50]
-            try: await sb('DELETE','/rest/v1/jobs',params={'id':'in.('+','.join(batch)+')','status':'eq.'+status})
+            try: gone=await sb('DELETE','/rest/v1/jobs',params={'id':'in.('+','.join(batch)+')','status':'eq.'+status,'select':'id'},headers={'Prefer':'return=representation'})
             except HTTPException:
                 errors+=len(batch);continue   # keep the files; the next run retries
-            deleted+=len(batch)
-            await remove_files_quietly(batch)
+            gone=[r['id'] for r in gone or []]   # only rows really deleted (a retried/changed row is skipped)
+            deleted+=len(gone)
+            if gone: await remove_files_quietly(gone)
     logs=True
     try: await sb('DELETE','/rest/v1/playback_logs',params={'created_at':'lt.'+before(LOG_DAYS)})
     except HTTPException as e:

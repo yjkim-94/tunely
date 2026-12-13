@@ -12,7 +12,7 @@ push_b64=lambda t:base64.urlsafe_b64decode(t+'='*(-len(t)%4))
 AGENT={'Authorization':'Bearer '+'a'*40}
 
 class FakeSupabase:
- def __init__(self,existing=None,claim=None):self.calls=[];self.existing=existing or [];self.claim=claim or []
+ def __init__(self,existing=None,claim=None,keep=()):self.calls=[];self.existing=existing or [];self.claim=claim or [];self.keep=keep
  async def __call__(self,method,path,**kw):
   self.calls.append((method,path,kw))
   if path=='/rest/v1/agents' and method=='GET':
@@ -22,6 +22,8 @@ class FakeSupabase:
   if path=='/storage/v1/object/sign/transfers':return [{'path':x,'signedURL':'/object/sign/transfers/'+x+'?token=t'} for x in kw['json']['paths']]
   if '/object/list/' in path:return [{'name':'audio.000'},{'name':'cover.jpg'}]
   if '/upload/sign/' in path:return {'url':'/object/upload/sign/'+path.split('/sign/',1)[1]+'?token=t'}
+  if method=='DELETE' and path=='/rest/v1/jobs' and 'select' in kw.get('params',{}):
+   return [{'id':i} for i in kw['params']['id'][4:-1].split(',') if i not in self.keep]
   if method=='GET':return self.existing
   if method=='POST' and path=='/rest/v1/jobs':return [{'id':JOB,**kw['json']}]
   return None
@@ -228,6 +230,11 @@ class SecurityTests(unittest.TestCase):
   self.assertEqual([c[2]['params']['status'] for c in fake.calls if c[:2]==('DELETE','/rest/v1/jobs')],['eq.ready'])
   log=[c[2]['params'] for c in fake.calls if c[:2]==('DELETE','/rest/v1/playback_logs')][0]
   self.assertAlmostEqual(age(log,'created_at'),7,delta=.01)
+ def test_cleanup_removes_files_only_for_rows_really_deleted(self):
+  fake=FakeSupabase(existing=[{'id':JOB}],keep=(JOB,))
+  with patch('api.index.sb',fake):r=self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32}).json()
+  self.assertEqual(r['deleted'],0);self.assertNotIn('/storage/v1/object/transfers',[c[1] for c in fake.calls])
+  d=[c for c in fake.calls if c[:2]==('DELETE','/rest/v1/jobs')][0][2];self.assertEqual(d['headers'],{'Prefer':'return=representation'})
  def test_cleanup_continues_when_logs_or_files_fail(self):
   class Fake(FakeSupabase):
    async def __call__(self,method,path,**kw):

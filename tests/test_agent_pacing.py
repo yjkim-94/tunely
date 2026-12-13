@@ -1,7 +1,7 @@
 import sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'agent'))
-from pacing import fail_message, idle_interval, retry_delay, should_retry
+from pacing import HEARTBEAT_POLL, fail_message, heartbeat_due, idle_interval, retry_delay, should_retry
 
 
 class PacingTest(unittest.TestCase):
@@ -18,6 +18,16 @@ class PacingTest(unittest.TestCase):
     def test_idle_interval_grows_to_15(self):
         self.assertEqual([idle_interval(n) for n in range(7)], [5, 7, 9, 11, 13, 15, 15])
         self.assertEqual(idle_interval(0), 5)   # a received job resets the counter to 0
+
+    def test_heartbeat_gap_stays_under_online_window(self):
+        # simulate the 5 s wake-ups: worst-case silence between sends must stay < 30 s
+        last, worst = 0, 0
+        for t in range(HEARTBEAT_POLL, 300, HEARTBEAT_POLL):
+            if heartbeat_due(t - last):
+                worst = max(worst, t - last)
+                last = t
+        self.assertEqual(worst, 20)
+        self.assertFalse(heartbeat_due(19.9))
 
     def test_fail_message(self):
         self.assertEqual(fail_message('YouTube 다운로드 실패', 'ERROR: x'), 'YouTube 다운로드 실패: ERROR: x')

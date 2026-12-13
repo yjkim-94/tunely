@@ -1,6 +1,7 @@
 """Pure timing/text helpers for the PC agent (kept free of I/O so tests can cover them)."""
 
 RETRY_DELAYS = (2, 5, 15)     # seconds between attempts of uploads/complete (3 retries)
+HEARTBEAT_POLL = 5            # the heartbeat thread wakes this often
 HEARTBEAT_EVERY = 20          # seconds; the API treats the PC as online for 30 s after the last call
 IDLE_MIN, IDLE_MAX, IDLE_STEP = 5, 15, 2
 ERROR_LIMIT = 400             # the API accepts 500 characters
@@ -14,6 +15,12 @@ def retry_delay(attempt):
 def should_retry(status):
     """Retry connection errors (status None) and 5xx; never 4xx (409 = cancelled, 401 = bad token)."""
     return status is None or status >= 500
+
+
+def heartbeat_due(since_last_send):
+    """True when a heartbeat should go out: >= 20 s since the last progress call (checked every 5 s,
+    so the gap never exceeds ~25 s, under the API's 30 s online window)."""
+    return since_last_send >= HEARTBEAT_EVERY
 
 
 def idle_interval(empty_polls):

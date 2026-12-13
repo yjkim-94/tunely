@@ -10,7 +10,7 @@ from pathlib import Path
 import requests, yt_dlp
 from dotenv import load_dotenv
 from loudness import MAX_MEASURE_SECONDS, compute_gain, parse_ebur128, plan_encode
-from pacing import HEARTBEAT_EVERY, fail_message, idle_interval, retry_delay, should_retry
+from pacing import HEARTBEAT_POLL, fail_message, heartbeat_due, idle_interval, retry_delay, should_retry
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -37,6 +37,10 @@ FORMAT = 'bestaudio[ext=m4a]/bestaudio/best'
 
 class Cancelled(Exception):
     pass
+
+
+class CancelledAfterRetry(Cancelled):
+    """409 on a retried call: the first attempt may have been applied and only its answer was lost."""
 
 
 _status = {'width': 0, 'at': 0.0}
@@ -87,7 +91,7 @@ def call(path, body=None, retry=False):
             attempt += 1
             continue
         if status == 409:
-            raise Cancelled()
+            raise (CancelledAfterRetry if attempt else Cancelled)()
         if retry and should_retry(status) and retry_delay(attempt) is not None:
             log(f'  서버 오류 {status}, 재시도합니다 ({path.split("/")[-1]})')
             time.sleep(retry_delay(attempt))
@@ -114,8 +118,8 @@ class Heartbeat:
         self.sent = time.monotonic()
 
     def _run(self):
-        while not self._stop.wait(HEARTBEAT_EVERY):
-            if time.monotonic() - self.sent < HEARTBEAT_EVERY:
+        while not self._stop.wait(HEARTBEAT_POLL):
+            if not heartbeat_due(time.monotonic() - self.sent):
                 continue
             try:
                 call(f'jobs/{self.jid}/progress', self.state)
@@ -423,6 +427,8 @@ def main():
         try:
             size, parts = process(job, folder)
             log(f'  완료 · {size / 1024 / 1024:.1f} MB · {parts}개 조각 업로드')
+        except CancelledAfterRetry:
+            log('  완료 확인 응답을 받지 못했어요(이미 처리됐을 수 있음).')
         except Cancelled:
             log('  iPhone에서 취소된 작업입니다.')
         except Exception as e:
@@ -430,6 +436,8 @@ def main():
             detail = re.sub(r'https?://\S+', '[URL]', str(e).replace('\x1b', ''))[-350:]
             if isinstance(e, yt_dlp.utils.DownloadError):
                 prefix = 'YouTube 다운로드 실패'
+            elif isinstance(e, requests.HTTPError):
+                prefix = '서버 요청 실패'
             elif isinstance(e, requests.RequestException):
                 prefix = '서버 연결 실패'
             else:
