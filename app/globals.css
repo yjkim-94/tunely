@@ -962,6 +962,11 @@ main {
   padding: var(--space-2);
   border-bottom: var(--line-dotted);
 }
+/* Long lists: rows far off screen skip layout and paint (DESIGN.md 8.8). Not while dragging. */
+.track-row:not(.reorder-row) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
 .track-row:active {
   background: var(--paper-2);
 }

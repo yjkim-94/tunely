@@ -86,9 +86,12 @@ import {
   setSyncPoster,
   syncStatus,
 } from "./sync";
-import { Cover } from "./cover";
+import { Cover, forgetCover } from "./cover";
 import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
+import { SeekBar } from "./seekbar";
+import { PlayerControls } from "./controls";
+import { TrackRow } from "./trackrow";
 import { useReorder } from "./reorder";
 
 if (typeof window !== "undefined") installSyncHooks();
@@ -252,7 +255,9 @@ async function api(
     method: method ?? (body === undefined ? "GET" : "POST"),
     credentials: "same-origin",
     headers:
-      body === undefined ? undefined : { "Content-Type": "application/json" },
+      body === undefined
+        ? { "X-App-Version": BUILD_ID }
+        : { "Content-Type": "application/json", "X-App-Version": BUILD_ID },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: signal ?? AbortSignal.timeout(12000),
   });
@@ -390,7 +395,6 @@ export default function Home() {
     [storage, setStorage] = useState({ usage: 0, quota: 0 });
   const [current, setCurrent] = useState<Meta>(),
     [playing, setPlaying] = useState(false),
-    [position, setPosition] = useState(0),
     [duration, setDuration] = useState(0),
     [queue, setQueueState] = useState<string[]>([]),
     [baseQueue, setBaseState] = useState<string[]>([]),
@@ -451,7 +455,17 @@ export default function Home() {
     savedRef = useRef<Saved>(emptySaved),
     seekRef = useRef<number | null>(null),
     lastSave = useRef(0),
-    playerRestored = useRef(false);
+    playerRestored = useRef(false),
+    // Playback position for saving. Not state: a time update must not re-render Home;
+    // <SeekBar> and <TrimSheet> read the audio element themselves.
+    posRef = useRef(0);
+  /** Remember the position of the current song (saved to "player-pos" by persistPos). */
+  const notePos = (p: number) => {
+    posRef.current = p;
+    savedRef.current = { ...savedRef.current, position: p };
+  };
+  /** What the seek bar shows while no source is loaded yet (restored or just switched song). */
+  const idlePos = () => posRef.current;
   const refresh = useCallback(async () => {
     // Songs waiting for a 되돌리기 are hidden at once but only removed from the DB later.
     setTracks(
@@ -521,7 +535,7 @@ export default function Home() {
         applyQueue(rq.queue, rq.base);
         setRepeat(s.repeat);
         setSpeed(s.speed);
-        setPosition(s.position);
+        posRef.current = s.position;
         playerRestored.current = true;
         const savedSort = await setting("library-sort", "new");
         if (SORTS.includes(savedSort)) setSortState(savedSort);
@@ -669,14 +683,14 @@ export default function Home() {
   useEffect(() => {
     savedRef.current = {
       id: current?.id,
-      position,
+      position: posRef.current,
       queue,
       base: baseQueue,
       shuffle,
       repeat,
       speed,
     };
-  }, [current, position, queue, baseQueue, shuffle, repeat, speed]);
+  }, [current, queue, baseQueue, shuffle, repeat, speed]);
   // "player" (queue, order, shuffle, repeat, speed) is written only when one of them changes;
   // the position goes to the small "player-pos" key (15 s, pause, leaving the app).
   useEffect(() => {
@@ -793,7 +807,7 @@ export default function Home() {
         return;
       }
       seekRef.current = 0;
-      setPosition(0);
+      posRef.current = 0;
       setCurrent(t);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -959,7 +973,7 @@ export default function Home() {
             : 0;
         if (heard > 3) {
           a.currentTime = on ? start : 0;
-          setPosition(a.currentTime);
+          notePos(a.currentTime);
           plog("prev-restart", { id: current?.id, heard: Math.round(heard) });
           return;
         }
@@ -1129,7 +1143,14 @@ export default function Home() {
     } catch (e) {
       if (!c.signal.aborted) {
         if (!more) setResults([]);
-        setNotice(errorText(e));
+        // The search server (yt-dlp) is down or busy; pasting a video URL still works.
+        const st = (e as { status?: number }).status;
+        setNotice(
+          errorText(e) +
+            (st === 502 || st === 503 || st === 504
+              ? " 영상 URL을 붙여 넣어도 저장할 수 있어요."
+              : ""),
+        );
       }
     } finally {
       if (!c.signal.aborted) {
@@ -1733,7 +1754,7 @@ export default function Home() {
         audio.current?.pause();
         if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
         setCurrent(undefined);
-        setPosition(0);
+        posRef.current = 0;
         savedRef.current = { ...savedRef.current, id: undefined, position: 0 };
       }
       // The Blob of a deleted record can be invalidated by iOS, so nothing is re-inserted
@@ -1786,6 +1807,7 @@ export default function Home() {
         artist: edit.artist.trim() || "알 수 없음",
         art: edit.art,
       });
+      forgetCover(edit.id);
       setEdit(undefined);
       await refresh();
     } catch (e) {
@@ -1845,12 +1867,17 @@ export default function Home() {
   }, [tab, sort, activeList, ready]);
   const trackIds = useMemo(() => new Set(tracks.map((t) => t.id)), [tracks]);
   const active = lists.find((l) => l.id === activeList);
-  const visible = tracks.filter(
-    (t) =>
-      (!active || active.tracks.includes(t.id)) &&
-      `${t.title} ${t.artist}`.toLowerCase().includes(filter.toLowerCase()),
-  );
-  sortTracks(visible, sort, playsSnap, active?.tracks);
+  const visible = useMemo(() => {
+    const q = filter.toLowerCase();
+    const inList = active ? new Set(active.tracks) : undefined;
+    const v = tracks.filter(
+      (t) =>
+        (!inList || inList.has(t.id)) &&
+        `${t.title} ${t.artist}`.toLowerCase().includes(q),
+    );
+    sortTracks(v, sort, playsSnap, active?.tracks);
+    return v;
+  }, [tracks, active, filter, sort, playsSnap]);
   // Dragging only makes sense for the saved playlist order (no filter, no selection).
   const reorderable = !!active && !filter && !selectionMode;
   const listReorder = useReorder(
@@ -1946,12 +1973,13 @@ export default function Home() {
   const viewStart = enforce ? rng.start : 0;
   const viewEnd = enforce ? rng.end : duration;
   const viewDur = Math.max(0, viewEnd - viewStart);
-  const viewPos = Math.min(viewDur, Math.max(0, position - viewStart));
   const seekView = (v: number) => {
     if (!audio.current) return;
     audio.current.currentTime = viewStart + v;
-    setPosition(viewStart + v);
+    notePos(viewStart + v);
   };
+  const cycleRepeat = () =>
+    setRepeat(repeat === "off" ? "all" : repeat === "all" ? "one" : "off");
   const seekBy = (delta: number) => {
     const a = audio.current;
     if (!a) return;
@@ -1962,7 +1990,7 @@ export default function Home() {
       Math.max(enforce ? rng.start : 0, a.currentTime + delta),
       enforce ? rng.end - 0.2 : end,
     );
-    setPosition(a.currentTime);
+    notePos(a.currentTime);
   };
   // Stop at the end point, keep out of the skipped parts and fade where the platform allows.
   const enforceRef = useRef({ enforce, start: rng.start, end: rng.end });
@@ -2123,97 +2151,64 @@ export default function Home() {
         ?.play()
         .catch(() => setNotice("재생할 수 없는 오디오 형식입니다."));
   };
-  const trackRows = (items: Meta[], all: Meta[] = items, offset = 0) =>
-    items.map((t, n) => {
-      const i = offset + n;
-      const row = reorderable
-        ? listReorder.rowProps(
-            t.id,
-            "track-row " + (current?.id === t.id ? "is-current" : ""),
-          )
-        : {
-            className:
-              "track-row " + (current?.id === t.id ? "is-current" : ""),
-          };
-      return (
-        <div {...row} key={t.id}>
-          {selectionMode ? (
-            <input
-              aria-label={`${t.title} 선택`}
-              type="checkbox"
-              checked={selected.includes(t.id)}
-              onChange={() =>
-                setSelected((s) =>
-                  s.includes(t.id)
-                    ? s.filter((id) => id !== t.id)
-                    : [...s, t.id],
-                )
+  // Row callbacks are stable (they take ids and read the latest state through a ref), so
+  // memoized rows do not re-render when only Home's other state changes.
+  const rowApi = useRef({
+    play: (_id: string) => {},
+    edit: (_id: string) => {},
+  });
+  rowApi.current = {
+    play: (id) => {
+      const t = tracks.find((x) => x.id === id);
+      if (t)
+        startTrack(
+          t,
+          visible.map((v) => v.id),
+        );
+    },
+    edit: (id) => {
+      const t = tracks.find((x) => x.id === id);
+      if (t) setEdit({ ...t });
+    },
+  };
+  const onRowPlay = useCallback((id: string) => rowApi.current.play(id), []);
+  const onRowEdit = useCallback((id: string) => rowApi.current.edit(id), []);
+  const onRowToggle = useCallback(
+    (id: string) =>
+      setSelected((s) =>
+        s.includes(id) ? s.filter((x) => x !== id) : [...s, id],
+      ),
+    [],
+  );
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const trackRows = (items: Meta[], offset = 0) =>
+    items.map((t, n) => (
+      <TrackRow
+        key={t.id}
+        t={t}
+        no={offset + n + 1}
+        current={current?.id === t.id}
+        eq={current?.id === t.id && playing}
+        selecting={selectionMode}
+        checked={selectedSet.has(t.id)}
+        onPlay={onRowPlay}
+        onToggle={onRowToggle}
+        onEdit={onRowEdit}
+        reorder={
+          reorderable
+            ? {
+                row: listReorder.rowProps(
+                  t.id,
+                  "track-row " + (current?.id === t.id ? "is-current" : ""),
+                ),
+                grip: listReorder.gripProps(t.id),
               }
-            />
-          ) : (
-            <span className="row-no">
-              {current?.id === t.id && playing ? (
-                <span className="equalizer">▮▮▮</span>
-              ) : (
-                String(i + 1).padStart(2, "0")
-              )}
-            </span>
-          )}
-          <button
-            className="track-main"
-            onClick={() =>
-              selectionMode
-                ? setSelected((s) =>
-                    s.includes(t.id)
-                      ? s.filter((id) => id !== t.id)
-                      : [...s, t.id],
-                  )
-                : startTrack(
-                    t,
-                    all.map((t) => t.id),
-                  )
-            }
-          >
-            <Cover track={t} />
-            <span>
-              <b>{t.title}</b>
-              <small>
-                {t.trim && <span className="codec-badge">구간</span>}
-                {t.codec === "aac" && (
-                  <span
-                    className="codec-badge"
-                    title="YouTube AAC 음원을 변환 없이 저장"
-                  >
-                    AAC 원본
-                  </span>
-                )}
-                {t.artist}
-              </small>
-            </span>
-          </button>
-          <span className="track-duration">
-            {fmt(t.trim ? trackRange(t).length : t.duration)}
-          </span>
-          <button
-            className="icon subtle"
-            aria-label={`${t.title} 수정`}
-            onClick={() => setEdit({ ...t })}
-          >
-            <MoreHorizontal size={20} />
-          </button>
-          {reorderable && (
-            <button
-              {...listReorder.gripProps(t.id)}
-              aria-label={`${t.title} 순서 바꾸기`}
-            >
-              <GripVertical size={20} />
-            </button>
-          )}
-        </div>
-      );
-    });
+            : undefined
+        }
+      />
+    ));
   // 아티스트순: one block per artist, each with a header (name, count, play that artist).
-  const artistGroups = groupByArtist(visible);
+  const artistGroups = useMemo(() => groupByArtist(visible), [visible]);
   const toast = notice ? (
     <div role="status" className="toast" onClick={() => setNotice("")}>
       <span>{notice.text}</span>
@@ -2646,7 +2641,7 @@ export default function Home() {
                               <Play size={18} fill="currentColor" />
                             </button>
                           </div>
-                          {trackRows(g.items, visible, g.offset)}
+                          {trackRows(g.items, g.offset)}
                         </div>
                       ))
                     : trackRows(visible)}
@@ -3485,8 +3480,7 @@ export default function Home() {
           if (!checkRange()) armEndTimer(a);
           countPlay(a);
           lastGood.current = a.currentTime;
-          setPosition(a.currentTime);
-          savedRef.current = { ...savedRef.current, position: a.currentTime };
+          notePos(a.currentTime);
           if (Date.now() - lastSave.current > 15000) persistPos();
           if (
             "mediaSession" in navigator &&
@@ -3563,83 +3557,25 @@ export default function Home() {
             </span>
           </button>
           <div className="player-center">
-            <div className="play-controls">
-              <button
-                className={"icon optional " + (shuffle ? "active" : "")}
-                aria-label="셔플"
-                aria-pressed={shuffle}
-                onClick={toggleShuffle}
-              >
-                <Shuffle size={22} />
-                {shuffle && <span className="stamp">ON</span>}
-              </button>
-              <button
-                className="icon"
-                aria-label="이전 곡"
-                onClick={() => next(-1)}
-              >
-                <SkipBack size={20} />
-              </button>
-              <button
-                className="play-button"
-                aria-label={playing ? "일시정지" : "재생"}
-                onClick={togglePlay}
-              >
-                {playing ? (
-                  <Pause size={20} fill="currentColor" />
-                ) : (
-                  <Play size={20} fill="currentColor" />
-                )}
-              </button>
-              <button
-                className="icon"
-                aria-label="다음 곡"
-                onClick={() => next()}
-              >
-                <SkipForward size={20} />
-              </button>
-              <button
-                className={
-                  "icon optional " + (repeat !== "off" ? "active" : "")
-                }
-                aria-label="반복"
-                aria-pressed={repeat !== "off"}
-                onClick={() =>
-                  setRepeat(
-                    repeat === "off" ? "all" : repeat === "all" ? "one" : "off",
-                  )
-                }
-              >
-                {repeat === "one" ? (
-                  <Repeat1 size={22} />
-                ) : (
-                  <Repeat size={22} />
-                )}
-                {repeat !== "off" && (
-                  <span className="stamp">
-                    {repeat === "one" ? "1곡" : "ON"}
-                  </span>
-                )}
-              </button>
-            </div>
-            <div className="seek">
-              <span>{fmt(viewPos)}</span>
-              <input
-                aria-label="재생 위치"
-                style={
-                  {
-                    "--pct": `${viewDur ? Math.min(100, (viewPos / viewDur) * 100) : 0}%`,
-                  } as React.CSSProperties
-                }
-                type="range"
-                min="0"
-                max={viewDur || 1}
-                step="0.1"
-                value={viewPos}
-                onChange={(e) => seekView(Number(e.target.value))}
-              />
-              <span>{fmt(viewDur)}</span>
-            </div>
+            <PlayerControls
+              size="mini"
+              playing={playing}
+              shuffle={shuffle}
+              repeat={repeat}
+              onShuffle={toggleShuffle}
+              onPrev={() => next(-1)}
+              onTogglePlay={togglePlay}
+              onNext={() => next()}
+              onRepeat={cycleRepeat}
+            />
+            <SeekBar
+              audio={audio}
+              start={viewStart}
+              length={viewDur}
+              label="재생 위치"
+              idle={idlePos}
+              onSeek={seekView}
+            />
           </div>
           <div className="player-extra">
             <button className="text-button" onClick={() => setExpanded(true)}>
@@ -3713,23 +3649,14 @@ export default function Home() {
             <Cover track={current} large />
             <h2>{current.title}</h2>
             <p>{current.artist}</p>
-            <div className="seek">
-              <span>{fmt(viewPos)}</span>
-              <input
-                aria-label="전체 플레이어 재생 위치"
-                style={
-                  {
-                    "--pct": `${viewDur ? Math.min(100, (viewPos / viewDur) * 100) : 0}%`,
-                  } as React.CSSProperties
-                }
-                type="range"
-                max={viewDur || 1}
-                value={viewPos}
-                step="0.1"
-                onChange={(e) => seekView(Number(e.target.value))}
-              />
-              <span>{fmt(viewDur)}</span>
-            </div>
+            <SeekBar
+              audio={audio}
+              start={viewStart}
+              length={viewDur}
+              label="전체 플레이어 재생 위치"
+              idle={idlePos}
+              onSeek={seekView}
+            />
             {enforce && (
               <p className="trim-playing">
                 <span className="trim-stamp">구간</span>
@@ -3752,63 +3679,17 @@ export default function Home() {
                 10초 <RotateCw size={16} />
               </button>
             </div>
-            <div className="full-controls">
-              <button
-                className={"icon " + (shuffle ? "active" : "")}
-                aria-label="셔플 전환"
-                aria-pressed={shuffle}
-                onClick={toggleShuffle}
-              >
-                <Shuffle size={26} />
-                {shuffle && <span className="stamp">ON</span>}
-              </button>
-              <button
-                className="icon"
-                aria-label="이전 음악"
-                onClick={() => next(-1)}
-              >
-                <SkipBack size={28} />
-              </button>
-              <button
-                className="play-button"
-                aria-label={playing ? "일시정지" : "재생"}
-                onClick={togglePlay}
-              >
-                {playing ? (
-                  <Pause size={26} fill="currentColor" />
-                ) : (
-                  <Play size={26} fill="currentColor" />
-                )}
-              </button>
-              <button
-                className="icon"
-                aria-label="다음 음악"
-                onClick={() => next()}
-              >
-                <SkipForward size={28} />
-              </button>
-              <button
-                className={"icon " + (repeat !== "off" ? "active" : "")}
-                aria-label="반복 전환"
-                aria-pressed={repeat !== "off"}
-                onClick={() =>
-                  setRepeat(
-                    repeat === "off" ? "all" : repeat === "all" ? "one" : "off",
-                  )
-                }
-              >
-                {repeat === "one" ? (
-                  <Repeat1 size={26} />
-                ) : (
-                  <Repeat size={26} />
-                )}
-                {repeat !== "off" && (
-                  <span className="stamp">
-                    {repeat === "one" ? "1곡" : "ON"}
-                  </span>
-                )}
-              </button>
-            </div>
+            <PlayerControls
+              size="full"
+              playing={playing}
+              shuffle={shuffle}
+              repeat={repeat}
+              onShuffle={toggleShuffle}
+              onPrev={() => next(-1)}
+              onTogglePlay={togglePlay}
+              onNext={() => next()}
+              onRepeat={cycleRepeat}
+            />
             <div className="speed-control">
               <span>재생 속도</span>
               <span className="select-wrap">
@@ -4317,12 +4198,12 @@ export default function Home() {
             trimFor.id === current?.id && duration ? duration : trimFor.duration
           }
           isCurrent={trimFor.id === current?.id}
-          position={position}
+          audio={audio}
           canFade={canFade}
           onPlayFrom={(sec) => {
             if (trimFor.id === current?.id && audio.current) {
               audio.current.currentTime = sec;
-              setPosition(sec);
+              notePos(sec);
               void audio.current.play().catch(() => {});
             } else {
               seekRef.current = sec;
@@ -4332,13 +4213,13 @@ export default function Home() {
                   [trimFor.id, ...queueRef.current],
                   [trimFor.id, ...baseRef.current],
                 );
-              setPosition(sec);
+              posRef.current = sec;
               setCurrent(trimFor);
             }
           }}
           onSeek={(sec) => {
             if (audio.current) audio.current.currentTime = sec;
-            setPosition(sec);
+            notePos(sec);
           }}
           onSave={async (range) => {
             try {
