@@ -63,6 +63,8 @@ const SHAPES: Record<string, string> = {
     '<circle class="d" cx="5" cy="12" r="1.7"/><circle class="d" cx="12" cy="12" r="1.7"/><circle class="d" cx="19" cy="12" r="1.7"/>',
   RotateCcw: '<path class="s" d="M4 12a8 8 0 1 0 2.4-5.7M4 4.5v4h4"/>',
   RotateCw: '<path class="s" d="M20 12a8 8 0 1 1-2.4-5.7M20 4.5v4h-4"/>',
+  GripVertical:
+    '<circle class="d" cx="9" cy="6" r="1.5"/><circle class="d" cx="15" cy="6" r="1.5"/><circle class="d" cx="9" cy="12" r="1.5"/><circle class="d" cx="15" cy="12" r="1.5"/><circle class="d" cx="9" cy="18" r="1.5"/><circle class="d" cx="15" cy="18" r="1.5"/>',
 };
 
 function make(name: keyof typeof SHAPES, Lucide: Lu.LucideIcon) {
@@ -138,3 +140,4 @@ export const LoaderCircle = make("LoaderCircle", Lu.LoaderCircle);
 export const MoreHorizontal = make("MoreHorizontal", Lu.MoreHorizontal);
 export const RotateCcw = make("RotateCcw", Lu.RotateCcw);
 export const RotateCw = make("RotateCw", Lu.RotateCw);
+export const GripVertical = make("GripVertical", Lu.GripVertical);

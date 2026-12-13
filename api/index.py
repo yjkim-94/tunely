@@ -1,12 +1,13 @@
 """Vercel Python Function + local Uvicorn entrypoint."""
-import asyncio, contextlib, hashlib, hmac, json, os, re, secrets, signal, sys, time
+import asyncio, contextlib, contextvars, hashlib, hmac, json, os, re, secrets, signal, sys, time
 from pathlib import Path
 from datetime import datetime, timezone
 from urllib.parse import parse_qs, urlparse
 from fastapi import FastAPI, HTTPException, Request, Response, Depends
 from fastapi.responses import StreamingResponse
-from typing import Literal
-from pydantic import BaseModel, Field
+from typing import Any, Literal
+import httpx
+from pydantic import BaseModel, Field, field_validator
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
 from dotenv import load_dotenv
@@ -135,9 +136,12 @@ async def logout(response:Response):
 @app.get('/api/health')
 async def health(token=Depends(auth)):
     import yt_dlp.version
-    seen=await agent_seen()
-    online=bool(seen) and time.time()-datetime.fromisoformat(seen).timestamp()<AGENT_ONLINE
-    return {'yt_dlp':yt_dlp.version.__version__,'agent_online':online,'agent_last_seen':seen,'configured':True}
+    storage=True
+    try: seen=await agent_seen()
+    except HTTPException as e:
+        print('health: storage unavailable',e.status_code,file=sys.stderr,flush=True); seen=None; storage=False
+    online=is_online(seen)
+    return {'yt_dlp':yt_dlp.version.__version__,'agent_online':online,'agent_last_seen':seen,'configured':True,'storage':storage}
 
 async def spawn(*args):
     return await asyncio.create_subprocess_exec(sys.executable,str(ROOT/'worker.py'),*args,stdout=asyncio.subprocess.PIPE,stderr=None,start_new_session=os.name!='nt',env={**os.environ,'PYTHONPATH':os.pathsep.join([str(ROOT.parent),*[p for p in sys.path if p]])})
@@ -179,17 +183,37 @@ async def search(body:Search,request:Request,token=Depends(auth)):
 BUCKET='transfers'
 JOB_FIELDS='id,video_id,title,artist,duration,thumbnail,status,progress,stage,error,created_at,ready_at,parts,size,source_codec,peaks'
 AGENT_ONLINE=30
-RETENTION_DAYS=3
+# Cleanup cron: how long each kind of row is kept (processing rows are left to claim_job).
+READY_DAYS=7      # by ready_at: finished on the PC but never received by the phone
+FAILED_DAYS=7     # by created_at
+QUEUED_DAYS=30    # by created_at
+LOG_DAYS=7        # playback_logs, by created_at
+SIGN_BATCH=200
 
 def supabase():
     url=os.getenv('SUPABASE_URL','').rstrip('/');key=os.getenv('SUPABASE_SECRET_KEY','')
     if not url or not key: raise HTTPException(503,'서버 저장소(Supabase) 설정이 필요합니다.')
-    import httpx
     return httpx.AsyncClient(base_url=url,headers={'apikey':key,'Authorization':'Bearer '+key},timeout=15)
 
-async def sb(method,path,**kw):
+# One Supabase client shared by all sb() calls inside a `shared_client()` block (e.g. one /api/jobs request).
+_shared=contextvars.ContextVar('sb_client',default=None)
+
+@contextlib.asynccontextmanager
+async def shared_client():
     async with supabase() as c:
-        r=await c.request(method,path,**kw)
+        token=_shared.set(c)
+        try: yield c
+        finally: _shared.reset(token)
+
+async def sb(method,path,**kw):
+    try:
+        c=_shared.get()
+        if c is not None: r=await c.request(method,path,**kw)
+        else:
+            async with supabase() as c: r=await c.request(method,path,**kw)
+    except httpx.HTTPError as e:
+        print('supabase unreachable',method,path,type(e).__name__,file=sys.stderr,flush=True)
+        raise HTTPException(503,'서버 저장소(Supabase)에 연결할 수 없어요. 잠시 후 다시 시도해 주세요.')
     if r.status_code>=400:
         print('supabase',method,path,r.status_code,r.text[:300],file=sys.stderr,flush=True)
         raise HTTPException(502,'서버 저장소 요청에 실패했습니다.')
@@ -207,6 +231,18 @@ async def signed_downloads(paths):
     if any(not urls.get(p) for p in paths): raise HTTPException(502,'전송 파일을 찾을 수 없습니다.')
     return [base()+urls[p] for p in paths]
 
+async def sign_many(paths):
+    """{path: url or None}. One batched request; entries Supabase reports as errors (missing file) map to None."""
+    out={}
+    for i in range(0,len(paths),SIGN_BATCH):
+        chunk=paths[i:i+SIGN_BATCH]
+        data=await sb('POST',f'/storage/v1/object/sign/{BUCKET}',json={'expiresIn':3600,'paths':chunk})
+        for d in data or []:
+            if d.get('path') and d.get('signedURL') and not d.get('error'): out[d['path']]=base()+d['signedURL']
+    return {p:out.get(p) for p in paths}
+
+TRANSFER_MISSING='PC가 보낸 파일을 찾을 수 없어요. 취소 후 다시 저장해 주세요.'
+
 async def signed_upload(path):
     data=await sb('POST',f'/storage/v1/object/upload/sign/{BUCKET}/{path}',headers={'x-upsert':'true'})
     return base()+data['url']
@@ -216,6 +252,14 @@ async def remove_files(job_ids):
         listed=await sb('POST',f'/storage/v1/object/list/{BUCKET}',json={'prefix':j+'/','limit':1000})
         paths=[f'{j}/{o["name"]}' for o in listed or []]
         if paths: await sb('DELETE',f'/storage/v1/object/{BUCKET}',json={'prefixes':paths})
+
+async def remove_files_quietly(job_ids):
+    # A leftover file is harmless (the row is gone); never let it fail the caller.
+    try: await remove_files(job_ids)
+    except Exception as e: print('remove_files failed',type(e).__name__,str(e)[:200],file=sys.stderr,flush=True)
+
+def is_online(seen):
+    return bool(seen) and time.time()-datetime.fromisoformat(seen).timestamp()<AGENT_ONLINE
 
 def job_id(value):
     if not re.fullmatch(r'[0-9a-f-]{36}',value): raise HTTPException(404,'작업을 찾을 수 없습니다.')
@@ -238,15 +282,20 @@ async def create_job(body:JobIn,token=Depends(auth)):
 
 @app.get('/api/jobs')
 async def list_jobs(token=Depends(auth)):
-    rows=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'status':'in.(queued,processing,ready,failed)','order':'created_at.asc'})
-    for row in rows:
-        if row['status']=='ready':
-            row['audio_urls']=await signed_downloads(audio_paths(row['id'],row['parts']))
-            try: row['cover_url']=(await signed_downloads([row['id']+'/cover.jpg']))[0]
-            except HTTPException: row['cover_url']=None
-    seen=await agent_seen()
-    online=bool(seen) and time.time()-datetime.fromisoformat(seen).timestamp()<AGENT_ONLINE
-    return {'jobs':rows,'agent':{'online':online,'last_seen':seen}}
+    async with shared_client():
+        rows=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'status':'in.(queued,processing,ready,failed)','order':'created_at.asc'})
+        ready=[r for r in rows if r['status']=='ready']
+        paths=[p for r in ready for p in [*audio_paths(r['id'],r['parts']),r['id']+'/cover.jpg']]
+        urls=await sign_many(paths) if paths else {}
+        for row in ready:
+            # One row with a missing file must not hide the others: it gets transfer_error and no URLs.
+            audio=[urls.get(p) for p in audio_paths(row['id'],row['parts'])]
+            if all(audio):
+                row['audio_urls']=audio;row['cover_url']=urls.get(row['id']+'/cover.jpg')
+            else:
+                row['audio_urls']=[];row['cover_url']=None;row['transfer_error']=TRANSFER_MISSING
+        seen=await agent_seen()
+        return {'jobs':rows,'agent':{'online':is_online(seen),'last_seen':seen}}
 
 @app.post('/api/jobs/{id}/received')
 async def received(id:str,token=Depends(auth)):
@@ -257,9 +306,10 @@ async def received(id:str,token=Depends(auth)):
         # Text-only library backup; keep an existing row so titles edited on the phone survive a restore.
         await sb('POST','/rest/v1/library_tracks',json={'video_id':j['video_id'],'title':j['title'],'artist':j['artist'],'duration':j['duration'],'codec':j['source_codec']},
                  headers={'Prefer':'resolution=ignore-duplicates'})
-    # The audio is on the phone now: drop the files and the job record.
-    await remove_files([id])
+    # The audio is on the phone now. Delete the row first: if that fails nothing is lost and the
+    # phone retries; a leftover file is only garbage (a ready row without its file would not be).
     await sb('DELETE','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.ready'})
+    await remove_files_quietly([id])
     return {'ok':True}
 
 @app.post('/api/jobs/{id}/retry')
@@ -292,6 +342,7 @@ async def agent_job(id,status='processing'):
 
 @app.post('/api/agent/claim')
 async def claim(request:Request,_=Depends(agent)):
+    await touch_agent(request)   # idle polling keeps the PC "online" too
     rows=await sb('POST','/rest/v1/rpc/claim_job',json={'agent':agent_name(request)})
     if not rows: return {'job':None}
     job=rows[0]
@@ -341,13 +392,26 @@ async def agent_fail(request:Request,id:str,body:Fail,_=Depends(agent)):
 async def cleanup(request:Request):
     secret=os.getenv('CRON_SECRET','')
     if len(secret)<16 or not hmac.compare_digest(request.headers.get('authorization','').encode(),('Bearer '+secret).encode()): raise HTTPException(401)
-    cutoff=datetime.fromtimestamp(time.time()-RETENTION_DAYS*86400,timezone.utc).isoformat()
-    old=await sb('GET','/rest/v1/jobs',params={'select':'id','created_at':'lt.'+cutoff})
-    ids=[r['id'] for r in old]
-    for i in range(0,len(ids),50):
-        await remove_files(ids[i:i+50])
-        await sb('DELETE','/rest/v1/jobs',params={'id':'in.('+','.join(ids[i:i+50])+')'})
-    return {'deleted':len(ids)}
+    def before(days): return datetime.fromtimestamp(time.time()-days*86400,timezone.utc).isoformat()
+    rules=[('ready','ready_at',before(READY_DAYS)),('failed','created_at',before(FAILED_DAYS)),('queued','created_at',before(QUEUED_DAYS))]
+    deleted=0;errors=0;seen=set()
+    for status,column,cutoff in rules:   # processing rows are never touched (claim_job reclaims them)
+        old=await sb('GET','/rest/v1/jobs',params={'select':'id','status':'eq.'+status,column:'lt.'+cutoff})
+        ids=[r['id'] for r in old or [] if r['id'] not in seen]
+        seen.update(ids)
+        for i in range(0,len(ids),50):
+            batch=ids[i:i+50]
+            try: gone=await sb('DELETE','/rest/v1/jobs',params={'id':'in.('+','.join(batch)+')','status':'eq.'+status,'select':'id'},headers={'Prefer':'return=representation'})
+            except HTTPException:
+                errors+=len(batch);continue   # keep the files; the next run retries
+            gone=[r['id'] for r in gone or []]   # only rows really deleted (a retried/changed row is skipped)
+            deleted+=len(gone)
+            if gone: await remove_files_quietly(gone)
+    logs=True
+    try: await sb('DELETE','/rest/v1/playback_logs',params={'created_at':'lt.'+before(LOG_DAYS)})
+    except HTTPException as e:
+        logs=False;print('cleanup: playback_logs not cleaned',e.status_code,file=sys.stderr,flush=True)
+    return {'deleted':deleted,'errors':errors,'logs_cleaned':logs}
 
 # ---------------------------------------------------------------------------
 # Library backup: titles, artists and playlists only (never audio), so the
@@ -440,9 +504,26 @@ async def notify(message):
 
 # ---------------------------------------------------------------------------
 # Temporary playback diagnostics (next track sometimes does not start on iPhone).
+MAX_EVENTS=300;MAX_EVENT_KEYS=16;MAX_TEXT=200
 class PlaybackLog(BaseModel):
     device:str=Field(default='',max_length=300)
-    events:list[dict]=Field(max_length=500)
+    events:list[dict[str,Any]]=Field(max_length=MAX_EVENTS)
+
+    @field_validator('events')
+    @classmethod
+    def clean(cls,events):
+        # Keep each entry small and flat: at most 16 keys, text cut to 200 chars, only
+        # text/number/bool/null values (nested values are dropped, not rejected, so a client
+        # that sends something extra still gets its batch accepted).
+        out=[]
+        for e in events:
+            row={}
+            for k,v in e.items():
+                if len(row)>=MAX_EVENT_KEYS: break
+                if isinstance(v,str): row[str(k)[:40]]=v[:MAX_TEXT]
+                elif v is None or isinstance(v,(bool,int,float)): row[str(k)[:40]]=v
+            out.append(row)
+        return out
 
 @app.post('/api/debug/playback')
 async def debug_playback(body:PlaybackLog,token=Depends(auth)):

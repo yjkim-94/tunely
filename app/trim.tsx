@@ -1,6 +1,6 @@
 "use client";
 /**
- * 구간 설정 sheet (DESIGN.md §8.3). The file is never cut; only start/end seconds are
+ * 구간 설정 sheet (DESIGN.md §8.6). The file is never cut; only start/end seconds are
  * stored on the track. While this sheet is open for the playing track, the player
  * ignores the saved range so the whole file can be scrubbed.
  */

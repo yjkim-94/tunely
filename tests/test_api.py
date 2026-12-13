@@ -2,6 +2,7 @@ import asyncio, json, os, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 from argon2 import PasswordHasher
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 os.environ.update(APP_PASSWORD_HASH=PasswordHasher().hash('test-password-only'),SESSION_SECRET='x'*48,COOKIE_SECURE='false',APP_ORIGIN='http://testserver',
  SUPABASE_URL='https://example.supabase.co',VAPID_PRIVATE_KEY='Q'*43,SUPABASE_SECRET_KEY='k',AGENT_TOKEN='a'*40,CRON_SECRET='c'*32)
@@ -11,7 +12,7 @@ push_b64=lambda t:base64.urlsafe_b64decode(t+'='*(-len(t)%4))
 AGENT={'Authorization':'Bearer '+'a'*40}
 
 class FakeSupabase:
- def __init__(self,existing=None,claim=None):self.calls=[];self.existing=existing or [];self.claim=claim or []
+ def __init__(self,existing=None,claim=None,keep=()):self.calls=[];self.existing=existing or [];self.claim=claim or [];self.keep=keep
  async def __call__(self,method,path,**kw):
   self.calls.append((method,path,kw))
   if path=='/rest/v1/agents' and method=='GET':
@@ -21,6 +22,8 @@ class FakeSupabase:
   if path=='/storage/v1/object/sign/transfers':return [{'path':x,'signedURL':'/object/sign/transfers/'+x+'?token=t'} for x in kw['json']['paths']]
   if '/object/list/' in path:return [{'name':'audio.000'},{'name':'cover.jpg'}]
   if '/upload/sign/' in path:return {'url':'/object/upload/sign/'+path.split('/sign/',1)[1]+'?token=t'}
+  if method=='DELETE' and path=='/rest/v1/jobs' and 'select' in kw.get('params',{}):
+   return [{'id':i} for i in kw['params']['id'][4:-1].split(',') if i not in self.keep]
   if method=='GET':return self.existing
   if method=='POST' and path=='/rest/v1/jobs':return [{'id':JOB,**kw['json']}]
   return None
@@ -210,7 +213,119 @@ class SecurityTests(unittest.TestCase):
  def test_cron_requires_secret(self):
   with patch('api.index.sb',FakeSupabase(existing=[{'id':JOB}])):
    self.assertEqual(self.c.get('/api/cron/cleanup').status_code,401)
-   self.assertEqual(self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32}).json(),{'deleted':1})
+   r=self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32}).json()
+  self.assertEqual((r['deleted'],r['errors'],r['logs_cleaned']),(1,0,True))
+ def test_cleanup_uses_per_status_cutoffs_and_deletes_row_before_files(self):
+  from datetime import datetime
+  fake=FakeSupabase(existing=[{'id':JOB}])
+  with patch('api.index.sb',fake):self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32})
+  gets=[c[2]['params'] for c in fake.calls if c[:2]==('GET','/rest/v1/jobs')]
+  self.assertEqual([g['status'] for g in gets],['eq.ready','eq.failed','eq.queued'])
+  self.assertNotIn('eq.processing',[g['status'] for g in gets])
+  age=lambda g,col:(time.time()-datetime.fromisoformat(g[col][3:]).timestamp())/86400
+  self.assertAlmostEqual(age(gets[0],'ready_at'),7,delta=.01);self.assertNotIn('created_at',gets[0])
+  self.assertAlmostEqual(age(gets[1],'created_at'),7,delta=.01);self.assertAlmostEqual(age(gets[2],'created_at'),30,delta=.01)
+  kinds=[c[:2] for c in fake.calls]
+  self.assertLess(kinds.index(('DELETE','/rest/v1/jobs')),kinds.index(('DELETE','/storage/v1/object/transfers')))
+  self.assertEqual([c[2]['params']['status'] for c in fake.calls if c[:2]==('DELETE','/rest/v1/jobs')],['eq.ready'])
+  log=[c[2]['params'] for c in fake.calls if c[:2]==('DELETE','/rest/v1/playback_logs')][0]
+  self.assertAlmostEqual(age(log,'created_at'),7,delta=.01)
+ def test_cleanup_removes_files_only_for_rows_really_deleted(self):
+  fake=FakeSupabase(existing=[{'id':JOB}],keep=(JOB,))
+  with patch('api.index.sb',fake):r=self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32}).json()
+  self.assertEqual(r['deleted'],0);self.assertNotIn('/storage/v1/object/transfers',[c[1] for c in fake.calls])
+  d=[c for c in fake.calls if c[:2]==('DELETE','/rest/v1/jobs')][0][2];self.assertEqual(d['headers'],{'Prefer':'return=representation'})
+ def test_cleanup_continues_when_logs_or_files_fail(self):
+  class Fake(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    if path=='/rest/v1/playback_logs' or '/object/list/' in path:
+     self.calls.append((method,path,kw));raise HTTPException(502,'x')
+    return await super().__call__(method,path,**kw)
+  fake=Fake(existing=[{'id':JOB}])
+  with patch('api.index.sb',fake):r=self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32}).json()
+  self.assertEqual((r['deleted'],r['logs_cleaned']),(1,False))
+ def test_cleanup_keeps_files_when_row_delete_fails(self):
+  class Fake(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    if method=='DELETE' and path=='/rest/v1/jobs':
+     self.calls.append((method,path,kw));raise HTTPException(502,'x')
+    return await super().__call__(method,path,**kw)
+  fake=Fake(existing=[{'id':JOB}])
+  with patch('api.index.sb',fake):r=self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32}).json()
+  self.assertEqual((r['deleted'],r['errors']),(0,1));self.assertNotIn('/storage/v1/object/transfers',[c[1] for c in fake.calls])
+ def test_list_jobs_isolates_rows_with_missing_files(self):
+  self.sign_in()
+  class Fake(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    if path=='/storage/v1/object/sign/transfers':
+     self.calls.append((method,path,kw))
+     return [{'path':p,'signedURL':None,'error':'Object not found'} if p.startswith('bad') else {'path':p,'signedURL':'/object/sign/transfers/'+p+'?token=t'} for p in kw['json']['paths']]
+    return await super().__call__(method,path,**kw)
+  fake=Fake(existing=[{'id':'bad-1','status':'ready','parts':2},{'id':JOB,'status':'ready','parts':1},{'id':'f','status':'failed','parts':None}])
+  with patch('api.index.sb',fake):r=self.c.get('/api/jobs').json()
+  bad,good,failed=r['jobs']
+  self.assertEqual((bad['audio_urls'],bad['cover_url']),([],None));self.assertEqual(bad['transfer_error'],'PC가 보낸 파일을 찾을 수 없어요. 취소 후 다시 저장해 주세요.')
+  self.assertEqual(len(good['audio_urls']),1);self.assertNotIn('transfer_error',good);self.assertTrue(good['cover_url'])
+  self.assertNotIn('transfer_error',failed)
+  self.assertEqual(len([c for c in fake.calls if c[1]=='/storage/v1/object/sign/transfers']),1)   # one batched request
+ def test_list_jobs_missing_cover_is_not_an_error(self):
+  self.sign_in()
+  class Fake(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    if path=='/storage/v1/object/sign/transfers':
+     return [{'path':p,'signedURL':None,'error':'nf'} if p.endswith('cover.jpg') else {'path':p,'signedURL':'/s/'+p} for p in kw['json']['paths']]
+    return await super().__call__(method,path,**kw)
+  with patch('api.index.sb',Fake(existing=[{'id':JOB,'status':'ready','parts':1}])):j=self.c.get('/api/jobs').json()['jobs'][0]
+  self.assertEqual(len(j['audio_urls']),1);self.assertIsNone(j['cover_url']);self.assertNotIn('transfer_error',j)
+ def test_received_deletes_row_before_files(self):
+  self.sign_in();fake=FakeSupabase()
+  with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',json={}).status_code,200)
+  kinds=[c[:2] for c in fake.calls]
+  self.assertLess(kinds.index(('DELETE','/rest/v1/jobs')),kinds.index(('DELETE','/storage/v1/object/transfers')))
+ def test_received_row_delete_failure_keeps_files(self):
+  self.sign_in()
+  class Fake(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    if method=='DELETE' and path=='/rest/v1/jobs':raise HTTPException(502,'x')
+    return await super().__call__(method,path,**kw)
+  fake=Fake()
+  with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',json={}).status_code,502)
+  self.assertNotIn('/storage/v1/object/transfers',[c[1] for c in fake.calls])
+ def test_received_file_delete_failure_is_ignored(self):
+  self.sign_in()
+  class Fake(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    if '/object/list/' in path:raise HTTPException(502,'x')
+    return await super().__call__(method,path,**kw)
+  with patch('api.index.sb',Fake()):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',json={}).status_code,200)
+ def test_sb_connection_error_is_503(self):
+  import httpx
+  self.sign_in()
+  async def boom(self,*a,**k):raise httpx.ConnectError('down')
+  with patch('httpx.AsyncClient.request',boom):
+   r=self.c.get('/api/jobs')
+   self.assertEqual(r.status_code,503);self.assertIn('Supabase',r.json()['detail'])
+   h=self.c.get('/api/health');self.assertEqual(h.status_code,200);self.assertFalse(h.json()['storage']);self.assertFalse(h.json()['agent_online'])
+ def test_health_reports_storage_ok(self):
+  self.sign_in()
+  with patch('api.index.sb',FakeSupabase()):h=self.c.get('/api/health').json()
+  self.assertTrue(h['storage']);self.assertTrue(h['agent_online'])
+ def test_claim_touches_agent(self):
+  fake=FakeSupabase()
+  with patch('api.index.sb',fake):self.assertEqual(self.c.post('/api/agent/claim',headers=AGENT).json(),{'job':None})
+  self.assertIn(('POST','/rest/v1/agents'),[c[:2] for c in fake.calls])
+ def test_debug_playback_limits(self):
+  self.sign_in();fake=FakeSupabase()
+  ev={'t':1,'e':'x'*500,'h':0,'ok':True,'n':None,'f':1.5,'nested':{'a':1},'lst':[1],**{f'k{i}':i for i in range(30)}}
+  with patch('api.index.sb',fake):
+   self.assertEqual(self.c.post('/api/debug/playback',json={'device':'d','events':[ev]}).status_code,200)
+   self.assertEqual(self.c.post('/api/debug/playback',json={'events':[{}]*301}).status_code,422)
+   self.assertEqual(self.c.post('/api/debug/playback',json={'events':[{}]*300}).status_code,200)
+   self.assertEqual(self.c.post('/api/debug/playback',json={'events':['x']}).status_code,422)
+  saved=[c for c in fake.calls if c[:2]==('POST','/rest/v1/playback_logs')][0][2]['json']['events'][0]
+  self.assertEqual(len(saved['e']),200);self.assertLessEqual(len(saved),16)
+  self.assertEqual((saved['t'],saved['h'],saved['ok'],saved['n'],saved['f']),(1,0,True,None,1.5))
+  self.assertNotIn('nested',saved);self.assertNotIn('lst',saved)
 
 class CancellationTests(unittest.IsolatedAsyncioTestCase):
  async def test_stop_kills_process_group(self):
