@@ -8,3 +8,7 @@ agent/.env
 tsconfig.tsbuildinfo
 tools/
 tmp/
+
+# YouTube cookies for the PC agent (COOKIES_FILE)
+cookies.txt
+*.cookies.txt

@@ -5,7 +5,14 @@
  * localStorage, so edits made offline or right before the app is closed are not lost.
  * `flushLibrary()` sends the current state of those items and clears them on success.
  */
-import { db } from "./db";
+import { db, toMeta, type Meta } from "./db";
+import {
+  bumpSeq,
+  decideSync,
+  stillSent,
+  splitBatches,
+  touchesBackup,
+} from "./lib/syncRules";
 
 type Op = "up" | "del";
 type Dirty = { t: Record<string, Op>; p: Record<string, Op> };
@@ -24,6 +31,12 @@ export type SyncBody = {
   delete_playlists: string[];
 };
 
+const TRACKS_PER_BATCH = 500;
+const LISTS_PER_BATCH = 100;
+const BATCH_BYTES = 400_000;
+// Only title, artist, codec and trim are backed up (see lib/syncRules). Changes to peaks, art
+// and the measured duration are intentionally ignored: duration is re-measured on the phone and
+// restored songs get theirs from YouTube, so it never needs its own backup trigger.
 const DIRTY = "tunely-sync-dirty";
 const INIT = "tunely-sync-init-v1";
 const LAST = "tunely-sync-at";
@@ -46,6 +59,7 @@ function save(d: Dirty) {
 let poster: ((body: SyncBody) => Promise<unknown>) | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let flushing = false;
+let lastError: number | undefined;
 const listeners = new Set<() => void>();
 
 function changed() {
@@ -53,8 +67,12 @@ function changed() {
   clearTimeout(timer);
   timer = setTimeout(() => void flushLibrary(), 1500);
 }
+// Change counter per entry (memory only; the stored dirty format stays plain "up"/"del").
+// A re-mark with the same op during a flush bumps it, so that entry is not cleared unsent.
+const seq: Record<string, number> = {};
 function mark(kind: "t" | "p", id: string, op: Op) {
   if (kind === "t" && !VIDEO.test(id)) return;
+  bumpSeq(seq, kind + ":" + id);
   const d = load();
   d[kind][id] = op;
   save(d);
@@ -65,8 +83,11 @@ let hooked = false;
 export function installSyncHooks() {
   if (hooked) return;
   hooked = true;
-  db.tracks.hook("creating", (_pk, obj) => mark("t", obj.id, "up"));
-  db.tracks.hook("updating", (_mods, pk) => mark("t", String(pk), "up"));
+  // "up" follows the editable `meta` table; `tracks` is never updated, only deleted.
+  db.meta.hook("creating", (_pk, obj) => mark("t", obj.id, "up"));
+  db.meta.hook("updating", (mods, pk) => {
+    if (touchesBackup(mods as object)) mark("t", String(pk), "up");
+  });
   db.tracks.hook("deleting", (pk) => mark("t", String(pk), "del"));
   db.playlists.hook("creating", (_pk, obj) => mark("p", obj.id, "up"));
   db.playlists.hook("updating", (_mods, pk) => mark("p", String(pk), "up"));
@@ -89,6 +110,8 @@ export function syncStatus() {
   return {
     pending: Object.keys(d.t).length + Object.keys(d.p).length,
     lastSync: at,
+    /** HTTP status of the last rejected send (e.g. 413/422: the server refuses this data). */
+    error: lastError,
   };
 }
 
@@ -111,57 +134,148 @@ export async function initialBackup() {
   changed();
 }
 
+const toRow = (id: string, t: Meta) => ({
+  video_id: id,
+  title: t.title.slice(0, 300),
+  artist: t.artist.slice(0, 200),
+  duration: Math.max(0, Math.min(86400, Math.round(t.duration || 0))),
+  codec: t.codec?.slice(0, 20) ?? null,
+  trim_start: t.trim ? Math.round(t.trim.start * 10) / 10 : null,
+  trim_end: t.trim ? Math.round(t.trim.end * 10) / 10 : null,
+});
+
+type Row = SyncBody["tracks"][number];
+type Unit =
+  | { t: string; row: Row }
+  | { t: string; del: true }
+  | { p: string; list: SyncBody["playlists"][number] }
+  | { p: string; del: true };
+
 export async function flushLibrary() {
   if (flushing || !poster || !navigator.onLine) return;
   const snapshot = load();
+  const seen = { ...seq };
   const tIds = Object.keys(snapshot.t);
   const pIds = Object.keys(snapshot.p);
   if (!tIds.length && !pIds.length) return;
   flushing = true;
+  let failed = false;
   try {
-    const body: SyncBody = {
-      tracks: [],
-      delete_tracks: [],
-      playlists: [],
-      delete_playlists: [],
-    };
-    for (const id of tIds) {
-      if (snapshot.t[id] === "del") {
-        body.delete_tracks.push(id);
+    const units: Unit[] = [];
+    // "up" for an item that is not here (e.g. an aborted receive) sends nothing at all.
+    const dropT: string[] = [],
+      dropP: string[] = [];
+    // Whether a song is on this phone decides "up" vs "del": a song that is here is never
+    // un-backed-up, and a deleted one is never re-added by a late "up".
+    const present = new Set(
+      (await db.tracks.where(":id").anyOf(tIds).primaryKeys()).map(String),
+    );
+    const metas = await db.meta.bulkGet(tIds);
+    for (let i = 0; i < tIds.length; i++) {
+      const id = tIds[i];
+      const act = decideSync(snapshot.t[id], present.has(id));
+      if (act === "drop") {
+        dropT.push(id);
         continue;
       }
-      const t = await db.tracks.get(id);
-      if (t)
-        body.tracks.push({
-          video_id: id,
-          title: t.title.slice(0, 300),
-          artist: t.artist.slice(0, 200),
-          duration: Math.max(0, Math.min(86400, Math.round(t.duration || 0))),
-          codec: t.codec?.slice(0, 20) ?? null,
-          trim_start: t.trim ? Math.round(t.trim.start * 10) / 10 : null,
-          trim_end: t.trim ? Math.round(t.trim.end * 10) / 10 : null,
-        });
+      if (act === "del") {
+        units.push({ t: id, del: true });
+        continue;
+      }
+      let m: Meta | undefined = metas[i];
+      if (!m) {
+        const t = await db.tracks.get(id);
+        if (t) m = toMeta(t);
+      }
+      if (m) units.push({ t: id, row: toRow(id, m) });
     }
     for (const id of pIds) {
-      if (snapshot.p[id] === "del") {
-        body.delete_playlists.push(id);
-        continue;
-      }
       const p = await db.playlists.get(id);
-      if (p)
-        body.playlists.push({ id, name: p.name.slice(0, 100), tracks: p.tracks });
+      const act = decideSync(snapshot.p[id], !!p);
+      if (act === "drop") dropP.push(id);
+      else if (act === "del") units.push({ p: id, del: true });
+      else if (p)
+        units.push({
+          p: id,
+          list: { id, name: p.name.slice(0, 100), tracks: p.tracks },
+        });
     }
-    await poster(body);
-    // Keep anything that changed again while the request was in flight.
-    const now = load();
-    for (const id of tIds) if (now.t[id] === snapshot.t[id]) delete now.t[id];
-    for (const id of pIds) if (now.p[id] === snapshot.p[id]) delete now.p[id];
-    save(now);
-    try {
-      localStorage.setItem(LAST, String(Date.now()));
-    } catch {}
+    if (dropT.length || dropP.length) {
+      const now = load();
+      for (const id of dropT)
+        if (
+          stillSent(now.t[id], snapshot.t[id], seq["t:" + id], seen["t:" + id])
+        )
+          delete now.t[id];
+      for (const id of dropP)
+        if (
+          stillSent(now.p[id], snapshot.p[id], seq["p:" + id], seen["p:" + id])
+        )
+          delete now.p[id];
+      save(now);
+    }
+    const songs = units.filter((u) => "t" in u);
+    const lists = units.filter((u) => "p" in u);
+    const batches = [
+      ...splitBatches(songs, TRACKS_PER_BATCH, BATCH_BYTES),
+      ...splitBatches(lists, LISTS_PER_BATCH, BATCH_BYTES),
+    ];
+    // A batch the server refuses (413/422) stays dirty; the following batches still go out.
+    let rejected: number | undefined;
+    for (const batch of batches) {
+      const body: SyncBody = {
+        tracks: [],
+        delete_tracks: [],
+        playlists: [],
+        delete_playlists: [],
+      };
+      const t: string[] = [],
+        p: string[] = [];
+      for (const u of batch) {
+        if ("t" in u) {
+          t.push(u.t);
+          if ("del" in u) body.delete_tracks.push(u.t);
+          else body.tracks.push(u.row);
+        } else {
+          p.push(u.p);
+          if ("del" in u) body.delete_playlists.push(u.p);
+          else body.playlists.push(u.list);
+        }
+      }
+      try {
+        await poster(body);
+      } catch (e) {
+        const status = (e as { status?: number } | null)?.status;
+        failed = true;
+        if (status === 413 || status === 422) {
+          rejected = status;
+          continue;
+        }
+        throw e;
+      }
+      // Only the batch that went through leaves the dirty list; keep what changed meanwhile.
+      const now = load();
+      for (const id of t)
+        if (
+          stillSent(now.t[id], snapshot.t[id], seq["t:" + id], seen["t:" + id])
+        )
+          delete now.t[id];
+      for (const id of p)
+        if (
+          stillSent(now.p[id], snapshot.p[id], seq["p:" + id], seen["p:" + id])
+        )
+          delete now.p[id];
+      save(now);
+    }
+    if (rejected) lastError = rejected;
+    else if (!failed) {
+      lastError = undefined;
+      try {
+        localStorage.setItem(LAST, String(Date.now()));
+      } catch {}
+    }
   } catch {
-    // Offline or server error: the dirty list stays and is retried later.
+    // Offline or server error: unsent batches stay in the dirty list and are retried later.
   } finally {
     flushing = false;
     listeners.forEach((fn) => fn());

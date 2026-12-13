@@ -4,21 +4,23 @@
  * stored on the track. While this sheet is open for the playing track, the player
  * ignores the saved range so the whole file can be scrubbed.
  */
-import { useEffect, useRef, useState } from "react";
-import { db, trackAudio, type Track } from "./db";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { updateMeta, trackAudio, type Meta } from "./db";
 import { Cover } from "./cover";
+import { useAudioPosition } from "./seekbar";
 import { Play, X } from "./icons";
 
 const fmt = (s: number) =>
   `${Math.floor(Math.max(0, s) / 60)}:${String(Math.floor(Math.max(0, s) % 60)).padStart(2, "0")}`;
 const MIN_LENGTH = 5;
-const PHONE_PEAKS_MAX = 30 * 60; // decode on the phone only up to 30 minutes
+const PHONE_PEAKS_MAX = 10 * 60; // decode on the phone only up to 10 minutes (memory)
+const PEAKS_SAMPLE_RATE = 8000; // peaks need no fidelity; decode small
 const BUCKETS = 300;
 
-async function phonePeaks(t: Track): Promise<number[] | undefined> {
-  const blob = await trackAudio(t);
+async function phonePeaks(t: Meta): Promise<number[] | undefined> {
+  const blob = await trackAudio(t.id);
   const data = await blob.arrayBuffer();
-  const ctx = new OfflineAudioContext(1, 1, 22050);
+  const ctx = new OfflineAudioContext(1, 1, PEAKS_SAMPLE_RATE);
   const buf = await ctx.decodeAudioData(data);
   const ch = buf.getChannelData(0);
   const size = Math.max(1, Math.floor(ch.length / BUCKETS));
@@ -38,7 +40,8 @@ export function TrimSheet({
   track,
   fullDuration,
   isCurrent,
-  position,
+  audio,
+  idle,
   canFade,
   onPlayFrom,
   onSeek,
@@ -46,10 +49,13 @@ export function TrimSheet({
   onPeaksSaved,
   onClose,
 }: {
-  track: Track;
+  track: Meta;
   fullDuration: number;
   isCurrent: boolean;
-  position: number;
+  /** The player element; the sheet follows its time itself (Home keeps no position state). */
+  audio: RefObject<HTMLAudioElement | null>;
+  /** Position to show while the element has nothing loaded yet. */
+  idle?: () => number;
   canFade: boolean;
   onPlayFrom: (seconds: number) => void;
   onSeek: (seconds: number) => void;
@@ -58,6 +64,7 @@ export function TrimSheet({
   onClose: () => void;
 }) {
   const dur = fullDuration;
+  const [position] = useAudioPosition(audio, idle);
   const [range, setRange] = useState({
     start: track.trim?.start ?? 0,
     end: Math.min(track.trim?.end ?? dur, dur || Infinity),
@@ -83,7 +90,7 @@ export function TrimSheet({
         if (!alive || !p) return;
         setPeaks(p);
         setPeaksState("ready");
-        await db.tracks.update(track.id, { peaks: p });
+        await updateMeta(track.id, { peaks: p }).catch(() => {});
         onPeaksSaved?.();
       })
       .catch(() => alive && setPeaksState("none"));
@@ -194,7 +201,18 @@ export function TrimSheet({
       el.removeEventListener("pointercancel", up);
       if (isCurrent) onSeek(last);
       else onPlayFrom(last); // not playing yet: start this track from there
-      setScrub(null);
+      // Keep showing the dropped spot until the element has really moved (or a moment passed).
+      const a = audio.current;
+      if (!a) return setScrub(null);
+      const done = () => {
+        clearTimeout(t);
+        a.removeEventListener("seeked", done);
+        a.removeEventListener("loadedmetadata", done);
+        setScrub(null);
+      };
+      const t = setTimeout(done, 1500);
+      a.addEventListener("seeked", done);
+      a.addEventListener("loadedmetadata", done);
     };
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerup", up);

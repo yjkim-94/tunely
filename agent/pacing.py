@@ -36,3 +36,72 @@ def fail_message(prefix, text):
         text = f'{prefix}: {text or "알 수 없는 오류"}'
     text = text or '알 수 없는 오류'
     return text[-ERROR_LIMIT:] if len(text) > ERROR_LIMIT else text
+
+
+# --- Server storage budget (HTTP 507 from /uploads) -------------------------------------------
+STORAGE_FULL_WAITS = (300, 600, 1200, 1800)   # 5, 10, 20, then 30 minutes between tries
+
+
+def storage_full_wait(count):
+    """Seconds to rest after the `count`-th (1-based) consecutive 507."""
+    return STORAGE_FULL_WAITS[min(max(count, 1), len(STORAGE_FULL_WAITS)) - 1]
+
+
+# --- YouTube "confirm you're not a bot" ----------------------------------------------------------
+BOT_PAUSE = 1800              # seconds without taking new jobs after a bot check
+BOT_FAIL_AFTER = 3            # the same job hitting it this many times in a row is failed
+BOT_MARKERS = ("confirm you're not a bot", 'not a bot', "you're not a robot")   # NOT "sign in to confirm your age"
+BOT_FAIL_MESSAGE = ('YouTube가 봇 확인을 요구해요. PC의 agent/.env에 COOKIES_FILE'
+                    '(브라우저에서 내보낸 cookies.txt)을 지정하면 해결될 수 있어요.')
+
+
+def is_bot_check(text):
+    """True for yt-dlp errors like "Sign in to confirm you're not a bot"."""
+    low = (text or '').lower().replace('\u2019', "'")
+    return any(m in low for m in BOT_MARKERS)
+
+
+def bot_check_action(count):
+    """What to do after the `count`-th consecutive bot check on one job: ('requeue', pause_seconds) or ('fail', pause_seconds)."""
+    return ('fail' if count >= BOT_FAIL_AFTER else 'requeue', BOT_PAUSE)
+
+
+# --- Thumbnails -----------------------------------------------------------------------------------
+THUMB_MAX_BYTES = 5 * 1024 * 1024
+THUMB_HOSTS = ('ytimg.com', 'ggpht.com')
+
+
+def safe_thumbnail_url(url):
+    """The URL if it is https on i.ytimg.com / *.ytimg.com / *.ggpht.com (no credentials, default port), else None."""
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(url or '')
+        host = (u.hostname or '').lower()
+        if u.scheme != 'https' or u.username or u.password or u.port not in (None, 443):
+            return None
+    except ValueError:
+        return None
+    return url if any(host == h or host.endswith('.' + h) for h in THUMB_HOSTS) else None
+
+
+# --- Small state file (bot-check counts and pause survive an agent restart) ----------------------
+def load_state(path):
+    """{'pause_until': epoch seconds, 'bot_counts': {job id: n}}; a missing or corrupt file gives an empty state."""
+    import json
+    try:
+        d = json.loads(open(path, encoding='utf-8').read())
+        counts = {str(k): int(v) for k, v in (d.get('bot_counts') or {}).items() if int(v) > 0}
+        import time
+        # A bad clock or an edited file must not freeze the agent for longer than one pause.
+        return {'pause_until': min(float(d.get('pause_until') or 0), time.time() + BOT_PAUSE), 'bot_counts': counts}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {'pause_until': 0.0, 'bot_counts': {}}
+
+
+def save_state(path, pause_until, bot_counts):
+    import json
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({'pause_until': pause_until, 'bot_counts': bot_counts}), encoding='utf-8')
+    except OSError:
+        pass
