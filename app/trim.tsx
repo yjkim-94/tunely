@@ -5,7 +5,7 @@
  * ignores the saved range so the whole file can be scrubbed.
  */
 import { useEffect, useRef, useState } from "react";
-import { db, trackAudio, type Track } from "./db";
+import { updateMeta, trackAudio, type Meta } from "./db";
 import { Cover } from "./cover";
 import { Play, X } from "./icons";
 
@@ -15,8 +15,8 @@ const MIN_LENGTH = 5;
 const PHONE_PEAKS_MAX = 30 * 60; // decode on the phone only up to 30 minutes
 const BUCKETS = 300;
 
-async function phonePeaks(t: Track): Promise<number[] | undefined> {
-  const blob = await trackAudio(t);
+async function phonePeaks(t: Meta): Promise<number[] | undefined> {
+  const blob = await trackAudio(t.id);
   const data = await blob.arrayBuffer();
   const ctx = new OfflineAudioContext(1, 1, 22050);
   const buf = await ctx.decodeAudioData(data);
@@ -46,7 +46,7 @@ export function TrimSheet({
   onPeaksSaved,
   onClose,
 }: {
-  track: Track;
+  track: Meta;
   fullDuration: number;
   isCurrent: boolean;
   position: number;
@@ -83,7 +83,7 @@ export function TrimSheet({
         if (!alive || !p) return;
         setPeaks(p);
         setPeaksState("ready");
-        await db.tracks.update(track.id, { peaks: p });
+        await updateMeta(track.id, { peaks: p });
         onPeaksSaved?.();
       })
       .catch(() => alive && setPeaksState("none"));
