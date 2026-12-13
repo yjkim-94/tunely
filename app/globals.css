@@ -967,6 +967,9 @@ main {
   content-visibility: auto;
   contain-intrinsic-size: auto 64px;
 }
+.track-row :focus-visible {
+  outline-offset: -3px; /* content-visibility clips at the row edge */
+}
 .track-row:active {
   background: var(--paper-2);
 }

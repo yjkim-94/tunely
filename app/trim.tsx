@@ -41,6 +41,7 @@ export function TrimSheet({
   fullDuration,
   isCurrent,
   audio,
+  idle,
   canFade,
   onPlayFrom,
   onSeek,
@@ -53,6 +54,8 @@ export function TrimSheet({
   isCurrent: boolean;
   /** The player element; the sheet follows its time itself (Home keeps no position state). */
   audio: RefObject<HTMLAudioElement | null>;
+  /** Position to show while the element has nothing loaded yet. */
+  idle?: () => number;
   canFade: boolean;
   onPlayFrom: (seconds: number) => void;
   onSeek: (seconds: number) => void;
@@ -61,7 +64,7 @@ export function TrimSheet({
   onClose: () => void;
 }) {
   const dur = fullDuration;
-  const [position] = useAudioPosition(audio);
+  const [position] = useAudioPosition(audio, idle);
   const [range, setRange] = useState({
     start: track.trim?.start ?? 0,
     end: Math.min(track.trim?.end ?? dur, dur || Infinity),
@@ -198,7 +201,18 @@ export function TrimSheet({
       el.removeEventListener("pointercancel", up);
       if (isCurrent) onSeek(last);
       else onPlayFrom(last); // not playing yet: start this track from there
-      setScrub(null);
+      // Keep showing the dropped spot until the element has really moved (or a moment passed).
+      const a = audio.current;
+      if (!a) return setScrub(null);
+      const done = () => {
+        clearTimeout(t);
+        a.removeEventListener("seeked", done);
+        a.removeEventListener("loadedmetadata", done);
+        setScrub(null);
+      };
+      const t = setTimeout(done, 1500);
+      a.addEventListener("seeked", done);
+      a.addEventListener("loadedmetadata", done);
     };
     el.addEventListener("pointermove", move);
     el.addEventListener("pointerup", up);

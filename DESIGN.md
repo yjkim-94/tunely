@@ -283,6 +283,7 @@ Tunely의 모든 화면은 이 문서를 따릅니다. 사람이든 에이전트
 ### 8.8 긴 목록의 렌더 비용
 
 - 보관함 곡 행(`.track-row`)에는 `content-visibility: auto; contain-intrinsic-size: auto 64px`를 씁니다(행 최소 높이와 같은 64px). 화면 밖 행은 배치·그리기를 건너뜁니다. 끌어서 순서를 바꾸는 행(`.reorder-row`)은 들어 올린 그림자가 잘리지 않도록 제외합니다.
+- 행 안쪽 요소의 포커스 표시(8.1 외곽선)는 행 가장자리에서 잘리지 않도록 `outline-offset: -3px`로 안쪽에 그립니다.
 - 목록의 커버 이미지는 `loading="lazy" decoding="async"`로 불러옵니다(큰 재생 화면 커버 제외).
 
 ---

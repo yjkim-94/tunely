@@ -86,7 +86,7 @@ import {
   setSyncPoster,
   syncStatus,
 } from "./sync";
-import { Cover, forgetCover } from "./cover";
+import { Cover } from "./cover";
 import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
 import { SeekBar } from "./seekbar";
@@ -494,6 +494,11 @@ export default function Home() {
       ?.estimate?.()
       .then((e) => setStorage({ usage: e.usage || 0, quota: e.quota || 0 }))
       .catch(() => {});
+  }, []);
+  /** After a meta write iOS has rewritten the record's Blobs: give the player a live copy. */
+  const syncCurrent = useCallback(async (id: string) => {
+    const m = await getMeta(id).catch(() => undefined);
+    if (m) setCurrent((c) => (c?.id === id ? m : c));
   }, []);
   // The playing song follows edits made in `meta` (range, title ...) without reloading its audio.
   useEffect(() => {
@@ -1823,7 +1828,7 @@ export default function Home() {
         artist: edit.artist.trim() || "알 수 없음",
         art: edit.art,
       });
-      forgetCover(edit.id);
+      await syncCurrent(edit.id);
       setEdit(undefined);
       await refresh();
     } catch (e) {
@@ -3460,6 +3465,7 @@ export default function Home() {
             Number.isFinite(a.duration)
           )
             void updateMeta(current.id, { duration: a.duration })
+              .then(() => syncCurrent(current.id))
               .then(refresh)
               .catch(() => {});
           if (seekRef.current !== null) {
@@ -4218,6 +4224,7 @@ export default function Home() {
           }
           isCurrent={trimFor.id === current?.id}
           audio={audio}
+          idle={idlePos}
           canFade={canFade}
           onPlayFrom={(sec) => {
             if (trimFor.id === current?.id && audio.current) {
@@ -4263,7 +4270,10 @@ export default function Home() {
               setNotice(errorText(e));
             }
           }}
-          onPeaksSaved={() => void refresh()}
+          onPeaksSaved={() => {
+            void syncCurrent(trimFor.id);
+            void refresh();
+          }}
           onClose={() => setTrimFor(undefined)}
         />
       )}

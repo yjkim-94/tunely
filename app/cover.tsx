@@ -1,27 +1,30 @@
 "use client";
-import { useState } from "react";
-import type { Track } from "./db";
+import { useEffect, useState } from "react";
+import { getMeta, type Track } from "./db";
 import { Music2 } from "./icons";
-import { Lru } from "./lib/lru.ts";
 
 /**
- * Object URLs of cover art, one per song id (LRU of 300). A list refresh reads the same
- * images again as new Blob objects; the URL is reused while the image is the same
- * (size and type), so rows do not reload their pictures. Evicted URLs are revoked.
+ * Object URLs of cover art, shared per Blob object and reference-counted: a URL is created
+ * by the first <Cover> that shows the Blob and revoked when the last one lets go, so no
+ * URL is revoked while a picture still uses it and unmounted (deleted) songs release theirs.
  */
-type Entry = { url: string; size: number; type: string };
-const urls = new Lru<string, Entry>(300, (_, e) => URL.revokeObjectURL(e.url));
-
-export function coverUrl(id: string, art: Blob): string {
-  const e = urls.get(id);
-  if (e && e.size === art.size && e.type === art.type) return e.url;
-  const url = URL.createObjectURL(art);
-  urls.set(id, { url, size: art.size, type: art.type });
-  return url;
+const urls = new WeakMap<Blob, { url: string; refs: number }>();
+function acquire(b: Blob) {
+  let e = urls.get(b);
+  if (!e) {
+    e = { url: URL.createObjectURL(b), refs: 0 };
+    urls.set(b, e);
+  }
+  e.refs++;
+  return e.url;
 }
-
-/** Drop the cached URL of a song whose art was replaced. */
-export const forgetCover = (id: string) => urls.delete(id);
+function release(b: Blob) {
+  const e = urls.get(b);
+  if (e && --e.refs <= 0) {
+    URL.revokeObjectURL(e.url);
+    urls.delete(b);
+  }
+}
 
 export function Cover({
   track,
@@ -30,9 +33,33 @@ export function Cover({
   track?: Pick<Track, "id" | "art" | "thumbnail">;
   large?: boolean;
 }) {
-  const [bad, setBad] = useState<string>();
-  const url = track?.art ? coverUrl(track.id, track.art) : track?.thumbnail;
-  const src = url && url !== bad ? url : undefined;
+  const art = track?.art;
+  const id = track?.id;
+  // iOS rewrites a record's Blobs on any write and kills URLs made from the old one. When the
+  // picture fails to load, read the record again once: `fresh.blob` null = that failed too.
+  const [fresh, setFresh] = useState<{ for: Blob; blob: Blob | null }>();
+  const eff = fresh && fresh.for === art ? fresh.blob : art;
+  const [url, setUrl] = useState<string>();
+  const [badThumb, setBadThumb] = useState<string>();
+  useEffect(() => {
+    if (!eff) {
+      setUrl(undefined);
+      return;
+    }
+    setUrl(acquire(eff));
+    return () => release(eff);
+  }, [eff]);
+  const thumb =
+    !eff && track?.thumbnail !== badThumb ? track?.thumbnail : undefined;
+  const src = eff ? url : thumb;
+  const onError = () => {
+    if (!eff) return setBadThumb(track?.thumbnail);
+    if (!art || !id || (fresh && fresh.for === art))
+      return setFresh({ for: art as Blob, blob: null });
+    void getMeta(id)
+      .then((m) => setFresh({ for: art, blob: m?.art ?? null }))
+      .catch(() => setFresh({ for: art, blob: null }));
+  };
   return (
     <div className={"cover " + (large ? "large" : "")}>
       {src ? (
@@ -41,7 +68,7 @@ export function Cover({
           alt=""
           loading={large ? undefined : "lazy"}
           decoding="async"
-          onError={() => setBad(url)}
+          onError={onError}
         />
       ) : (
         <Music2 size={large ? 68 : 24} />
