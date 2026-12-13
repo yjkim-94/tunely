@@ -117,21 +117,48 @@ export async function getMeta(id: string): Promise<Meta | undefined> {
   const t = await db.tracks.get(id);
   return t ? toMeta(t) : undefined;
 }
-/** Edit a song's display record (never `tracks`). A song not backfilled yet gets its record first. */
+const NO_ROOM = "저장 공간이 부족해 저장하지 못했어요.";
+const isHere = async (id: string) =>
+  (await db.tracks.where(":id").equals(id).count()) > 0;
+/**
+ * Create `meta` records from `tracks` values, only where the song still exists and has no
+ * record yet (checked in the same rw transaction: a deleted song is never resurrected and a
+ * concurrent edit is never overwritten). `tracks` is only read.
+ */
+async function addMissingMeta(list: Meta[]) {
+  await db.transaction("rw", db.tracks, db.meta, async () => {
+    for (const m of list)
+      if ((await isHere(m.id)) && !(await db.meta.get(m.id)))
+        await db.meta.add(m);
+  });
+}
+/**
+ * Edit a song's display record (never `tracks`). A song not backfilled yet gets its record
+ * first. Throws if nothing could be written, so callers never report a lost edit as saved.
+ */
 export async function updateMeta(id: string, changes: Partial<Meta>) {
+  if (!(await isHere(id))) return;
   if (!(await db.meta.get(id))) {
     const t = await db.tracks.get(id);
     if (!t) return;
-    await db.meta.add(toMeta(t)).catch(() => {});
+    const m = toMeta(t);
+    try {
+      await addMissingMeta([m]);
+    } catch {
+      // Maybe the cover copy does not fit: the song can still be edited without it.
+      await addMissingMeta([{ ...m, art: undefined }]).catch(() => {});
+    }
   }
-  await db.meta.update(id, changes);
+  if (!(await db.meta.update(id, changes))) throw new Error(NO_ROOM);
 }
 const BACKFILL_CHUNK = 20;
+let backfilling: Promise<void> = Promise.resolve();
 /**
  * The library for the screens, from `meta`. Songs without a `meta` record (saved by an older
- * version) get one copied from `tracks` a few at a time; `tracks` is only read, never written.
- * If copying fails the song is still shown from its `tracks` values. `meta` records without a
- * song are removed (safe: they hold no audio).
+ * version) are shown at once from a read-only copy of their `tracks` values, and their `meta`
+ * records are written in the background a few at a time (`tracks` is never written).
+ * `meta.art` duplicates `tracks.art` after a backfill; that doubling of the small cover image
+ * is accepted. `meta` records without a song are removed (safe: they hold no audio).
  */
 export async function loadLibrary(): Promise<Meta[]> {
   const ids = (await db.tracks.toCollection().primaryKeys()).map(String);
@@ -143,24 +170,21 @@ export async function loadLibrary(): Promise<Meta[]> {
     if (m) out.push(m);
     else missing.push(id);
   });
+  const made: Meta[] = [];
   for (let i = 0; i < missing.length; i += BACKFILL_CHUNK) {
-    const made: Meta[] = [];
-    for (const id of missing.slice(i, i + BACKFILL_CHUNK)) {
-      try {
-        const t = await db.tracks.get(id);
-        if (t) made.push(toMeta(t));
-      } catch {}
-    }
-    if (!made.length) continue;
-    out.push(...made);
     try {
-      // Add only where still absent so a concurrent edit is never overwritten.
-      await db.transaction("rw", db.meta, async () => {
-        for (const m of made)
-          if (!(await db.meta.get(m.id))) await db.meta.add(m);
-      });
+      const rows = await db.tracks.bulkGet(
+        missing.slice(i, i + BACKFILL_CHUNK),
+      );
+      for (const t of rows) if (t) made.push(toMeta(t));
     } catch {}
   }
+  out.push(...made);
+  if (made.length)
+    backfilling = backfilling.then(async () => {
+      for (let i = 0; i < made.length; i += BACKFILL_CHUNK)
+        await addMissingMeta(made.slice(i, i + BACKFILL_CHUNK)).catch(() => {});
+    });
   const known = new Set(ids);
   const stray = (await db.meta.toCollection().primaryKeys())
     .map(String)
@@ -170,7 +194,7 @@ export async function loadLibrary(): Promise<Meta[]> {
     void db
       .transaction("rw", db.tracks, db.meta, async () => {
         for (const id of stray)
-          if (!(await db.tracks.get(id))) await db.meta.delete(id);
+          if (!(await isHere(id))) await db.meta.delete(id);
       })
       .catch(() => {});
   return out;

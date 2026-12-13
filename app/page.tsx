@@ -301,6 +301,16 @@ function canonicalClient(raw: string) {
     throw new Error("올바른 YouTube 영상 URL을 입력해 주세요.");
   return { id, url: "https://www.youtube.com/watch?v=" + id };
 }
+const sameMeta = (a: Meta, b: Meta) =>
+  a === b ||
+  (a.title === b.title &&
+    a.artist === b.artist &&
+    a.duration === b.duration &&
+    a.trim?.start === b.trim?.start &&
+    a.trim?.end === b.trim?.end &&
+    a.art?.size === b.art?.size &&
+    a.art?.type === b.art?.type &&
+    a.thumbnail === b.thumbnail);
 export default function Home() {
   const [initPhase, setInitPhase] = useState("저장소를 확인하고 있어요"),
     [ready, setReady] = useState(false),
@@ -387,6 +397,7 @@ export default function Home() {
     [notice, setNoticeState] = useState<Notice | null>(null),
     [offline, setOffline] = useState(false),
     [persistent, setPersistent] = useState<boolean>(),
+    [persistRefused, setPersistRefused] = useState(false),
     [standalone, setStandalone] = useState(true),
     [hintsClosed, setHintsClosed] = useState<{
       install?: boolean;
@@ -488,7 +499,8 @@ export default function Home() {
   useEffect(() => {
     setCurrent((c) => {
       const m = c && tracks.find((t) => t.id === c.id);
-      return m && m !== c ? m : c;
+      // Same values: keep the object so effects that depend on it do not re-run.
+      return m && !sameMeta(m, c) ? m : c;
     });
   }, [tracks]);
   useEffect(() => {
@@ -1342,7 +1354,11 @@ export default function Home() {
             void navigator.storage
               .persisted()
               .then((p) => (p ? true : navigator.storage.persist()))
-              .then(setPersistent)
+              .then((ok) => {
+                setPersistent(ok);
+                // Asked again after the first song and still refused: now worth telling.
+                if (!ok) setPersistRefused(true);
+              })
               .catch(() => {});
         }
         handledJobs.current.add(job.id);
@@ -2404,7 +2420,9 @@ export default function Home() {
                 const kind =
                   !standalone && !hintsClosed.install
                     ? "install"
-                    : persistent === false && !hintsClosed.persist
+                    : persistRefused &&
+                        persistent === false &&
+                        !hintsClosed.persist
                       ? "persist"
                       : null;
                 if (!kind) return null;
@@ -3523,9 +3541,10 @@ export default function Home() {
           if (!audioRetried.current) {
             audioRetried.current = true;
             // The element has already lost its position; use the last saved one.
-            void reloadAudio(current.id, {
-              at: lastGood.current,
-              play: true,
+            const id = current.id;
+            reloadAudio(id, { at: lastGood.current, play: true }).catch((e) => {
+              loadFailed.current = id;
+              setNotice(errorText(e));
             });
             return;
           }
@@ -4230,6 +4249,9 @@ export default function Home() {
                   }
                 : undefined;
               await updateMeta(trimFor.id, { trim });
+              // The playing record gets the new range before anything else reads it.
+              const fresh = await getMeta(trimFor.id);
+              if (fresh) setCurrent((c) => (c?.id === fresh.id ? fresh : c));
               await refresh();
               setNotice(
                 trim
