@@ -165,6 +165,9 @@ npm run dev
 npm run typecheck
 ```
 ```bash
+npm test
+```
+```bash
 npm run build
 ```
 ```bash
@@ -172,6 +175,8 @@ npm run build
 ```
 
 백엔드 테스트는 로그인·세션 만료·출처 검사·URL 검증·호출 제한, 대기열 등록·중복 방지·수신 후 삭제, 에이전트 인증·조각 업로드 URL·취소 충돌, 검색 정렬 전달, 오류 문구의 서명 URL 제거, 정리 Cron 인증을 확인합니다. Supabase와 YouTube 통신은 테스트에서 대체하므로 실제 다운로드 성공을 보장하지 않습니다.
+
+앱의 순수 로직(대기열·정렬·구간·표기)은 `app/lib/*.test.ts`에서 Node 내장 테스트 러너로 확인합니다. TypeScript를 그대로 실행하므로 **Node 22.18 이상**(또는 23 이상)이 필요하고, GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 타입 검사, `npm test`, Python 테스트를 돌립니다.
 
 ## 제약과 주의사항
 

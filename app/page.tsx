@@ -24,7 +24,6 @@ import {
   WifiOff,
   HardDrive,
   LogOut,
-  Link as LinkIcon,
   LoaderCircle,
   MoreHorizontal,
   RotateCcw,
@@ -56,6 +55,21 @@ import {
   type Playlist,
   type Play as PlayStat,
 } from "./db";
+import { ago, bytes, compact, fmt } from "./lib/format.ts";
+import { artistGroups as groupByArtist, SORTS, sortTracks } from "./lib/librarySort.ts";
+import {
+  insertIds,
+  pickNext,
+  restoreQueue,
+  restoreRemoved,
+  reshuffleOrder,
+  shuffleOff,
+  shuffleOn,
+  shuffled,
+  sleepNext,
+  startQueue,
+} from "./lib/queue.ts";
+import { rangeStep } from "./lib/range.ts";
 import {
   flushLibrary,
   initialBackup,
@@ -116,24 +130,6 @@ const sorts: [SearchSort, string][] = [
   ["date", "최신순"],
   ["views", "조회수순"],
 ];
-const compact = (n: number) =>
-  n >= 1e8
-    ? `${+(n / 1e8).toFixed(n < 1e9 ? 1 : 0)}억`
-    : n >= 1e4
-      ? `${+(n / 1e4).toFixed(n < 1e5 ? 1 : 0)}만`
-      : n.toLocaleString("ko-KR");
-const ago = (ts: number) => {
-  const d = (Date.now() / 1000 - ts) / 86400;
-  return d >= 365
-    ? `${Math.floor(d / 365)}년 전`
-    : d >= 30
-      ? `${Math.floor(d / 30)}개월 전`
-      : d >= 7
-        ? `${Math.floor(d / 7)}주 전`
-        : d >= 1
-          ? `${Math.floor(d)}일 전`
-          : "오늘";
-};
 const resultMeta = (t: Result) =>
   [
     t.views != null && `조회수 ${compact(t.views)}${t.views < 1e4 ? "회" : ""}`,
@@ -220,23 +216,8 @@ const emptySaved: Saved = {
   repeat: "off",
   speed: 1,
 };
-const fmt = (s: number) =>
-  `${Math.floor((s || 0) / 60)}:${String(Math.floor((s || 0) % 60)).padStart(2, "0")}`;
-const bytes = (n: number) =>
-  n > 1024 ** 3
-    ? `${(n / 1024 ** 3).toFixed(1)} GB`
-    : `${(n / 1024 ** 2).toFixed(1)} MB`;
 const errorText = (e: unknown) =>
   e instanceof Error ? e.message : "작업 중 오류가 발생했습니다.";
-// Fisher–Yates
-const shuffled = <T,>(arr: T[]) => {
-  const a = [...arr];
-  for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [a[i], a[j]] = [a[j], a[i]];
-  }
-  return a;
-};
 type Notice = { text: string; action?: { label: string; run: () => void } };
 type Sleep = { mode: "time"; min: number; endAt: number } | { mode: "track" };
 const SLEEP_OPTIONS: [string, string][] = [
@@ -247,7 +228,6 @@ const SLEEP_OPTIONS: [string, string][] = [
   ["60", "1시간"],
   ["track", "이 곡 끝나면"],
 ];
-const SORTS = ["new", "old", "title", "artist", "most", "recent"];
 const SEARCH_HISTORY_MAX = 10;
 async function api(
   path: string,
@@ -504,16 +484,9 @@ export default function Home() {
           s.position = pos.position;
         savedRef.current = s;
         setShuffle(s.shuffle);
-        if (s.shuffle && !s.base) {
-          // Older saves kept no base order: treat the saved order as the base and shuffle it.
-          const q = [...new Set(s.queue)];
-          applyQueue(
-            s.id && q.includes(s.id)
-              ? [s.id, ...shuffled(q.filter((id) => id !== s.id))]
-              : shuffled(q),
-            q,
-          );
-        } else applyQueue(s.queue, s.base ?? s.queue);
+        // Older saves kept no base order: restoreQueue shuffles the saved order as the base.
+        const rq = restoreQueue(s);
+        applyQueue(rq.queue, rq.base);
         setRepeat(s.repeat);
         setSpeed(s.speed);
         setPosition(s.position);
@@ -805,14 +778,8 @@ export default function Home() {
   const startTrack = (t: Track, ids?: string[]) => {
     playOnLoad.current = true;
     if (ids) {
-      const base = [...new Set(ids)];
-      if (!base.includes(t.id)) base.unshift(t.id);
-      applyQueue(
-        shuffleRef.current
-          ? [t.id, ...shuffled(base.filter((id) => id !== t.id))]
-          : base,
-        base,
-      );
+      const { queue: q, base } = startQueue(ids, t.id, shuffleRef.current);
+      applyQueue(q, base);
       plog("queue-start", {
         id: t.id,
         q: base.length,
@@ -836,19 +803,10 @@ export default function Home() {
     const cur = current?.id;
     if (!shuffleRef.current) {
       shuffleRef.current = true;
-      applyQueue(
-        cur && q.includes(cur)
-          ? [cur, ...shuffled(q.filter((id) => id !== cur))]
-          : shuffled(q),
-        q,
-      );
+      const r = shuffleOn(q, cur);
+      applyQueue(r.queue, r.base);
     } else {
-      const inQ = new Set(q);
-      const inBase = new Set(baseRef.current);
-      const restored = [
-        ...baseRef.current.filter((id) => inQ.has(id)),
-        ...q.filter((id) => !inBase.has(id)),
-      ];
+      const restored = shuffleOff(q, baseRef.current);
       shuffleRef.current = false;
       applyQueue(restored);
     }
@@ -867,12 +825,7 @@ export default function Home() {
       const first = tracks.find((t) => t.id === uniq[0]);
       if (first) startTrack(first, uniq);
     } else {
-      const place = (arr: string[]) => {
-        const rest = arr.filter((id) => !uniq.includes(id));
-        if (where === "end") return [...rest, ...uniq];
-        rest.splice(rest.indexOf(cur || "") + 1, 0, ...uniq);
-        return rest;
-      };
+      const place = (arr: string[]) => insertIds(arr, uniq, where, cur);
       applyQueue(place(queueRef.current), place(baseRef.current));
     }
     plog("queue-add", { where, n: uniq.length });
@@ -897,8 +850,7 @@ export default function Home() {
   /** New round after the queue end: reshuffle (shuffle on), never starting with the song that just played. */
   const reshuffleRound = (ids: string[], cur?: string) => {
     if (!shuffleRef.current || ids.length < 2) return ids;
-    const order = shuffled(ids);
-    if (order[0] === cur) [order[0], order[1]] = [order[1], order[0]];
+    const order = reshuffleOrder(ids, cur);
     applyQueue(order);
     return order;
   };
@@ -927,13 +879,9 @@ export default function Home() {
       const ids = queueRef.current.filter((id) =>
         tracks.some((t) => t.id === id),
       );
-      const i = ids.indexOf(current?.id || "") + 1;
-      const nid =
-        i < ids.length
-          ? ids[i]
-          : repeat === "all"
-            ? reshuffleRound(ids, current?.id)[0]
-            : undefined;
+      const nid = sleepNext(ids, current?.id, repeat, (x) =>
+        reshuffleRound(x, current?.id),
+      );
       const t = tracks.find((x) => x.id === nid);
       if (t && t.id !== current?.id) {
         playOnLoad.current = false;
@@ -990,30 +938,28 @@ export default function Home() {
           return;
         }
       }
-      let i = here + delta;
-      let order = ids;
-      if (i >= ids.length) {
-        if (ended && repeat !== "all") {
-          plog("next-skip", {
-            why: "queue-end",
-            ended,
-            from: current?.id,
-            q: ids.length,
-          });
-          return;
-        }
-        i = 0;
-        order = reshuffleRound(ids, current?.id);
+      const pick = pickNext({
+        ids,
+        here,
+        delta,
+        ended,
+        repeat,
+        reshuffle: (x) => reshuffleRound(x, current?.id),
+      });
+      if (pick.type === "queue-end") {
+        plog("next-skip", {
+          why: "queue-end",
+          ended,
+          from: current?.id,
+          q: ids.length,
+        });
+        return;
       }
-      if (i < 0) {
-        if (here >= 0 && repeat === "off") {
-          // First song, nothing before it: just restart it.
-          if (a) a.currentTime = on ? start : 0;
-          return;
-        }
-        i = ids.length - 1;
+      if (pick.type === "restart") {
+        if (a) a.currentTime = on ? start : 0;
+        return;
       }
-      const t = tracks.find((t) => t.id === order[i]);
+      const t = tracks.find((t) => t.id === pick.id);
       plog("next", {
         delta,
         ended,
@@ -1223,7 +1169,13 @@ export default function Home() {
           const total = job.size || 0;
           if (total && navigator.storage?.estimate) {
             const e = await navigator.storage.estimate();
-            if (e.quota && total > e.quota - (e.usage || 0))
+            // Chunks of this job already stored do not need space again.
+            const have = (
+              await db.parts.where("track").equals(job.video_id).toArray()
+            )
+              .filter((p) => p.job === job.id)
+              .reduce((n, p) => n + p.blob.size, 0);
+            if (e.quota && total - have > e.quota - (e.usage || 0))
               throw new Error(QUOTA_TEXT);
           }
           // Each chunk (≤40MB) goes straight to IndexedDB, so a 10-hour file
@@ -1509,6 +1461,7 @@ export default function Home() {
   // cancelled here was cleaned up by the server (expired).
   const knownJobs = useRef(new Map<string, string>());
   const jobFails = useRef(0);
+  const jobsOk = useRef(0);
   const orphansChecked = useRef(false);
   const syncJobs = useCallback(async () => {
     try {
@@ -1516,7 +1469,7 @@ export default function Home() {
       const d: { jobs: Job[]; agent: { online: boolean } } = await r.json();
       jobFails.current = 0;
       setJobsDown(false);
-      setJobsOkAt(Date.now());
+      jobsOk.current = Date.now();
       setAgentOnline(d.agent.online);
       setJobs((old) => {
         const merged = d.jobs.map((j) => {
@@ -1542,7 +1495,12 @@ export default function Home() {
       for (const [id, video] of knownJobs.current)
         if (!serverIds.has(id)) {
           knownJobs.current.delete(id);
-          if (!handledJobs.current.has(id)) gone.push(video);
+          // Another job for the same song is still in the list: nothing was lost.
+          if (
+            !handledJobs.current.has(id) &&
+            !d.jobs.some((j) => j.video_id === video)
+          )
+            gone.push(video);
         }
       for (const j of d.jobs)
         if (["queued", "processing", "ready"].includes(j.status))
@@ -1576,6 +1534,7 @@ export default function Home() {
       }
     } catch {
       if (++jobFails.current >= 2) {
+        setJobsOkAt(jobsOk.current);
         setJobsDown(true);
         setAgentOnline(undefined);
       }
@@ -1745,25 +1704,9 @@ export default function Home() {
             clearTimeout(pendingTimer.current);
             ids.forEach((id) => pendingDelete.current.delete(id));
             // Put the songs back at their old places in the queue (best effort).
-            const restore = (cur: string[], old: string[]) => {
-              const out = cur.filter((id) => !ids.includes(id));
-              old.forEach((id, i) => {
-                if (!ids.includes(id) || out.includes(id)) return;
-                let at = 0;
-                for (let k = i - 1; k >= 0; k--) {
-                  const p = out.indexOf(old[k]);
-                  if (p >= 0) {
-                    at = p + 1;
-                    break;
-                  }
-                }
-                out.splice(at, 0, id);
-              });
-              return out;
-            };
             applyQueue(
-              restore(queueRef.current, snapshot.q),
-              restore(baseRef.current, snapshot.base),
+              restoreRemoved(queueRef.current, snapshot.q, ids),
+              restoreRemoved(baseRef.current, snapshot.base, ids),
             );
             plog("delete-undo", { n: ids.length });
             void refresh().then(persistPlayer);
@@ -1843,29 +1786,12 @@ export default function Home() {
   }, [tab, sort, activeList, ready]);
   const trackIds = useMemo(() => new Set(tracks.map((t) => t.id)), [tracks]);
   const active = lists.find((l) => l.id === activeList);
-  let visible = tracks.filter(
+  const visible = tracks.filter(
     (t) =>
       (!active || active.tracks.includes(t.id)) &&
       `${t.title} ${t.artist}`.toLowerCase().includes(filter.toLowerCase()),
   );
-  visible.sort((a, b) =>
-    active
-      ? active.tracks.indexOf(a.id) - active.tracks.indexOf(b.id)
-      : sort === "title"
-        ? a.title.localeCompare(b.title, "ko")
-        : sort === "old"
-          ? a.added - b.added
-          : sort === "artist"
-            ? a.artist.localeCompare(b.artist, "ko") ||
-              a.title.localeCompare(b.title, "ko")
-            : sort === "most"
-              ? (playsSnap[b.id]?.count || 0) - (playsSnap[a.id]?.count || 0) ||
-                b.added - a.added
-              : sort === "recent"
-                ? (playsSnap[b.id]?.last || 0) - (playsSnap[a.id]?.last || 0) ||
-                  b.added - a.added
-                : b.added - a.added,
-  );
+  sortTracks(visible, sort, playsSnap, active?.tracks);
   // Dragging only makes sense for the saved playlist order (no filter, no selection).
   const reorderable = !!active && !filter && !selectionMode;
   const listReorder = useReorder(
@@ -2002,27 +1928,26 @@ export default function Home() {
         ? Math.max(0, Math.min(1, (sl.endAt - Date.now()) / 10000))
         : 1;
     const { enforce: on, start, end } = enforceRef.current;
-    if (!on || end <= start) {
-      if (a.volume !== gain) a.volume = gain;
-      return false;
-    }
     const t = a.currentTime;
-    if (t < end - 1) advanced.current = false; // e.g. repeat-one jumped back
-    if (t < start - 0.25) {
-      a.currentTime = start;
-    } else if (t >= end - 0.05) {
-      // timeupdate can fire again before the next track loads: advance only once
-      if (advanced.current) return true;
-      advanced.current = true;
+    const step = rangeStep({
+      t,
+      start,
+      end,
+      on,
+      advanced: advanced.current,
+      canFade: canFadeRef.current,
+      gain,
+    });
+    advanced.current = step.advanced;
+    if (step.action === "seek") a.currentTime = step.seekTo!;
+    else if (step.action === "end-again") return true; // timeupdate can fire again before the next track loads
+    else if (step.action === "end") {
       plog("range-end", { at: Math.round(t * 10) / 10, end });
-      a.volume = 1;
+      a.volume = step.volume!;
       nextRef.current(1, true);
       return true;
-    } else if (canFadeRef.current) {
-      const fadeIn = start > 0 ? (t - start) / 0.5 : 1;
-      const fadeOut = (end - t) / 1;
-      a.volume = Math.max(0, Math.min(1, fadeIn, fadeOut)) * gain;
-    } else if (a.volume !== gain) a.volume = gain;
+    } else if (step.volume !== undefined && a.volume !== step.volume)
+      a.volume = step.volume;
     return false;
   };
   const checkRangeRef = useRef(checkRange);
@@ -2125,10 +2050,14 @@ export default function Home() {
   };
   const togglePlay = () => {
     if (playing) audio.current?.pause();
+    else if (
+      current &&
+      (loadFailed.current === current.id || audio.current?.error)
+    )
+      retryLoad(current.id);
     else if (current && srcFor.current !== current.id) {
       // The element still holds the previous song (or nothing): never play that one.
-      if (loadFailed.current === current.id) retryLoad(current.id);
-      else playOnLoad.current = true; // the pending load starts it
+      playOnLoad.current = true; // the pending load starts it
     } else
       void audio.current
         ?.play()
@@ -2224,17 +2153,7 @@ export default function Home() {
       );
     });
   // 아티스트순: one block per artist, each with a header (name, count, play that artist).
-  const artistGroups = (() => {
-    const groups: { artist: string; items: Track[]; offset: number }[] = [];
-    let offset = 0;
-    for (const t of visible) {
-      const g = groups[groups.length - 1];
-      if (g && g.artist === t.artist) g.items.push(t);
-      else groups.push({ artist: t.artist, items: [t], offset });
-      offset++;
-    }
-    return groups;
-  })();
+  const artistGroups = groupByArtist(visible);
   const toast = notice ? (
     <div role="status" className="toast" onClick={() => setNotice("")}>
       <span>{notice.text}</span>
@@ -3236,6 +3155,10 @@ export default function Home() {
                       try {
                         const r = await api("health");
                         const d = await r.json();
+                        if (d.storage === false)
+                          return setHealth(
+                            "서버 저장소(Supabase)에 연결할 수 없어요. 잠시 후 다시 확인해 주세요.",
+                          );
                         setHealth(
                           `서버 연결됨 · yt-dlp ${d.yt_dlp} · PC 에이전트 ${d.agent_online ? "연결됨" : "꺼짐"}`,
                         );

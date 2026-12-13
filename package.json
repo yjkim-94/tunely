@@ -6,6 +6,7 @@
     "dev": "node scripts/dev.mjs",
     "build": "next build && node scripts/build-sw.mjs",
     "typecheck": "tsc --noEmit",
+    "test": "node --test 'app/**/*.test.ts'",
     "start": "node scripts/preview.mjs",
     "preview": "node scripts/preview.mjs"
   },
