@@ -229,7 +229,7 @@ class SecurityTests(unittest.TestCase):
   self.assertLess(kinds.index(('DELETE','/rest/v1/jobs')),kinds.index(('DELETE','/storage/v1/object/transfers')))
   self.assertEqual([c[2]['params']['status'] for c in fake.calls if c[:2]==('DELETE','/rest/v1/jobs')],['eq.ready'])
   log=[c[2]['params'] for c in fake.calls if c[:2]==('DELETE','/rest/v1/playback_logs')][0]
-  self.assertAlmostEqual(age(log,'created_at'),7,delta=.01)
+  self.assertAlmostEqual(age(log,'received_at'),7,delta=.01)
  def test_cleanup_removes_files_only_for_rows_really_deleted(self):
   fake=FakeSupabase(existing=[{'id':JOB}],keep=(JOB,))
   with patch('api.index.sb',fake):r=self.c.get('/api/cron/cleanup',headers={'Authorization':'Bearer '+'c'*32}).json()

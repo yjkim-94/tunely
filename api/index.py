@@ -209,7 +209,7 @@ AGENT_ONLINE=30
 READY_DAYS=7      # by ready_at: finished on the PC but never received by the phone
 FAILED_DAYS=7     # by created_at
 QUEUED_DAYS=30    # by created_at
-LOG_DAYS=7        # playback_logs, by created_at
+LOG_DAYS=7        # playback_logs, by received_at
 SIGN_BATCH=200
 TRANSFER_BUDGET=900*1024*1024   # Supabase free plan Storage is 1GB; keep headroom for covers and metadata
 CLAIM_MARGIN=100*1024*1024   # claim stops this far below the budget
@@ -469,7 +469,7 @@ async def cleanup(request:Request):
             if gone: await remove_files_quietly(gone)
     orphans=await remove_orphan_folders()
     logs=True
-    try: await sb('DELETE','/rest/v1/playback_logs',params={'created_at':'lt.'+before(LOG_DAYS)})
+    try: await sb('DELETE','/rest/v1/playback_logs',params={'received_at':'lt.'+before(LOG_DAYS)})
     except HTTPException as e:
         logs=False;print('cleanup: playback_logs not cleaned',e.status_code,file=sys.stderr,flush=True)
     return {'deleted':deleted,'errors':errors,'logs_cleaned':logs,'orphans_removed':orphans}
