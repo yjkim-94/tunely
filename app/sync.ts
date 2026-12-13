@@ -6,7 +6,13 @@
  * `flushLibrary()` sends the current state of those items and clears them on success.
  */
 import { db, toMeta, type Meta } from "./db";
-import { decideSync, splitBatches, touchesBackup } from "./lib/syncRules";
+import {
+  bumpSeq,
+  decideSync,
+  stillSent,
+  splitBatches,
+  touchesBackup,
+} from "./lib/syncRules";
 
 type Op = "up" | "del";
 type Dirty = { t: Record<string, Op>; p: Record<string, Op> };
@@ -61,8 +67,12 @@ function changed() {
   clearTimeout(timer);
   timer = setTimeout(() => void flushLibrary(), 1500);
 }
+// Change counter per entry (memory only; the stored dirty format stays plain "up"/"del").
+// A re-mark with the same op during a flush bumps it, so that entry is not cleared unsent.
+const seq: Record<string, number> = {};
 function mark(kind: "t" | "p", id: string, op: Op) {
   if (kind === "t" && !VIDEO.test(id)) return;
+  bumpSeq(seq, kind + ":" + id);
   const d = load();
   d[kind][id] = op;
   save(d);
@@ -144,6 +154,7 @@ type Unit =
 export async function flushLibrary() {
   if (flushing || !poster || !navigator.onLine) return;
   const snapshot = load();
+  const seen = { ...seq };
   const tIds = Object.keys(snapshot.t);
   const pIds = Object.keys(snapshot.p);
   if (!tIds.length && !pIds.length) return;
@@ -192,9 +203,15 @@ export async function flushLibrary() {
     if (dropT.length || dropP.length) {
       const now = load();
       for (const id of dropT)
-        if (now.t[id] === snapshot.t[id]) delete now.t[id];
+        if (
+          stillSent(now.t[id], snapshot.t[id], seq["t:" + id], seen["t:" + id])
+        )
+          delete now.t[id];
       for (const id of dropP)
-        if (now.p[id] === snapshot.p[id]) delete now.p[id];
+        if (
+          stillSent(now.p[id], snapshot.p[id], seq["p:" + id], seen["p:" + id])
+        )
+          delete now.p[id];
       save(now);
     }
     const songs = units.filter((u) => "t" in u);
@@ -238,8 +255,16 @@ export async function flushLibrary() {
       }
       // Only the batch that went through leaves the dirty list; keep what changed meanwhile.
       const now = load();
-      for (const id of t) if (now.t[id] === snapshot.t[id]) delete now.t[id];
-      for (const id of p) if (now.p[id] === snapshot.p[id]) delete now.p[id];
+      for (const id of t)
+        if (
+          stillSent(now.t[id], snapshot.t[id], seq["t:" + id], seen["t:" + id])
+        )
+          delete now.t[id];
+      for (const id of p)
+        if (
+          stillSent(now.p[id], snapshot.p[id], seq["p:" + id], seen["p:" + id])
+        )
+          delete now.p[id];
       save(now);
     }
     if (rejected) lastError = rejected;

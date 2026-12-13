@@ -41,3 +41,19 @@ export const decideSync = (
   op: "up" | "del",
   present: boolean,
 ): "up" | "del" | "drop" => (present ? "up" : op === "del" ? "del" : "drop");
+
+/** Count one more change of an entry. */
+export const bumpSeq = (seq: Record<string, number>, key: string) => {
+  seq[key] = (seq[key] ?? 0) + 1;
+};
+/**
+ * Whether a dirty entry may be cleared after its batch was sent: the op and the change counter
+ * must both be what the snapshot saw (a same-op re-mark during the request keeps it dirty).
+ * Entries without a counter (read from storage, never marked this session) count as 0.
+ */
+export const stillSent = (
+  nowOp: string | undefined,
+  snapOp: string | undefined,
+  nowSeq = 0,
+  snapSeq = 0,
+) => nowOp === snapOp && nowSeq === snapSeq;
