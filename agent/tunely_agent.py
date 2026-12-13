@@ -428,7 +428,7 @@ def main():
             size, parts = process(job, folder)
             log(f'  완료 · {size / 1024 / 1024:.1f} MB · {parts}개 조각 업로드')
         except CancelledAfterRetry:
-            log('  완료 확인 응답을 받지 못했어요(이미 처리됐을 수 있음).')
+            log('  재시도 중 서버가 작업을 받지 않았어요(이미 처리됐거나 취소된 작업일 수 있음).')
         except Cancelled:
             log('  iPhone에서 취소된 작업입니다.')
         except Exception as e:
