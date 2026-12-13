@@ -7,12 +7,13 @@ export const BACKED_UP = ["title", "artist", "codec", "trim"];
 export const touchesBackup = (mods: object) =>
   Object.keys(mods).some((k) => BACKED_UP.includes(k.split(".")[0]));
 
-/** Split `items` into batches of at most `maxCount` items and about `maxBytes` of JSON. */
+/** Split `items` into batches of at most `maxCount` items and about `maxBytes` of UTF-8 JSON. */
 export function splitBatches<T>(
   items: T[],
   maxCount: number,
   maxBytes: number,
-  size: (item: T) => number = (x) => JSON.stringify(x).length,
+  size: (item: T) => number = (x) =>
+    new TextEncoder().encode(JSON.stringify(x)).length,
 ): T[][] {
   const out: T[][] = [];
   let cur: T[] = [];
@@ -30,3 +31,13 @@ export function splitBatches<T>(
   if (cur.length) out.push(cur);
   return out;
 }
+
+/**
+ * What to send for a dirty item. A delete goes out only for a recorded "del" of an item that is
+ * gone; "up" of an absent item (an aborted receive/restore whose hook already fired) sends
+ * nothing; "del" of an item that is back on the phone becomes an "up".
+ */
+export const decideSync = (
+  op: "up" | "del",
+  present: boolean,
+): "up" | "del" | "drop" => (present ? "up" : op === "del" ? "del" : "drop");

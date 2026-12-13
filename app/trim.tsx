@@ -87,7 +87,7 @@ export function TrimSheet({
         if (!alive || !p) return;
         setPeaks(p);
         setPeaksState("ready");
-        await updateMeta(track.id, { peaks: p });
+        await updateMeta(track.id, { peaks: p }).catch(() => {});
         onPeaksSaved?.();
       })
       .catch(() => alive && setPeaksState("none"));

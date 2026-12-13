@@ -6,7 +6,7 @@
  * `flushLibrary()` sends the current state of those items and clears them on success.
  */
 import { db, toMeta, type Meta } from "./db";
-import { splitBatches, touchesBackup } from "./lib/syncRules";
+import { decideSync, splitBatches, touchesBackup } from "./lib/syncRules";
 
 type Op = "up" | "del";
 type Dirty = { t: Record<string, Op>; p: Record<string, Op> };
@@ -151,6 +151,9 @@ export async function flushLibrary() {
   let failed = false;
   try {
     const units: Unit[] = [];
+    // "up" for an item that is not here (e.g. an aborted receive) sends nothing at all.
+    const dropT: string[] = [],
+      dropP: string[] = [];
     // Whether a song is on this phone decides "up" vs "del": a song that is here is never
     // un-backed-up, and a deleted one is never re-added by a late "up".
     const present = new Set(
@@ -159,7 +162,12 @@ export async function flushLibrary() {
     const metas = await db.meta.bulkGet(tIds);
     for (let i = 0; i < tIds.length; i++) {
       const id = tIds[i];
-      if (!present.has(id)) {
+      const act = decideSync(snapshot.t[id], present.has(id));
+      if (act === "drop") {
+        dropT.push(id);
+        continue;
+      }
+      if (act === "del") {
         units.push({ t: id, del: true });
         continue;
       }
@@ -171,17 +179,23 @@ export async function flushLibrary() {
       if (m) units.push({ t: id, row: toRow(id, m) });
     }
     for (const id of pIds) {
-      if (snapshot.p[id] === "del") {
-        units.push({ p: id, del: true });
-        continue;
-      }
       const p = await db.playlists.get(id);
-      if (p)
+      const act = decideSync(snapshot.p[id], !!p);
+      if (act === "drop") dropP.push(id);
+      else if (act === "del") units.push({ p: id, del: true });
+      else if (p)
         units.push({
           p: id,
           list: { id, name: p.name.slice(0, 100), tracks: p.tracks },
         });
-      else units.push({ p: id, del: true });
+    }
+    if (dropT.length || dropP.length) {
+      const now = load();
+      for (const id of dropT)
+        if (now.t[id] === snapshot.t[id]) delete now.t[id];
+      for (const id of dropP)
+        if (now.p[id] === snapshot.p[id]) delete now.p[id];
+      save(now);
     }
     const songs = units.filter((u) => "t" in u);
     const lists = units.filter((u) => "p" in u);
