@@ -115,11 +115,12 @@ Vercel에서 YouTube 다운로드를 시도하면 봇으로 판단되어 차단�
 | `서버 연결 실패` 반복 | `agent\.env`의 `TUNELY_URL`과 인터넷 연결 확인 |
 | HTTP 401 | `AGENT_TOKEN` 값이나 앞뒤 공백 확인 |
 | `업로드 실패 (HTTP 413)` | 구버전 에이전트입니다. 창을 닫고 다시 실행(자동 업데이트) |
-| `Sign in to confirm you're not a bot` | 집 IP도 YouTube가 제한한 경우로, 쿠키 사용 기능 추가가 필요합니다 |
+| `Sign in to confirm you're not a bot` | YouTube가 봇 확인을 요구한 경우입니다. 에이전트는 그 곡을 대기열로 되돌리고 30분간 새 작업을 쉬며, 같은 곡에서 3번 연속이면 실패 처리합니다. 브라우저에서 내보낸 `cookies.txt` 경로를 `agent\.env`의 `COOKIES_FILE`에 지정하세요(로그인 정보와 같으니 공유 금지, `tools\` 폴더는 Git에서 제외됩니다) |
+| `서버 임시 공간이 가득 찼어요` | 받지 않은 곡이 서버에 900MB 가까이 쌓인 상태입니다. 에이전트가 그 곡을 되돌리고 5분 뒤 다시 시도하며, iPhone에서 앱을 열어 곡을 받으면 풀립니다 |
 
 ## 배포 (Vercel + Supabase)
 
-이 프로젝트는 **Next.js 정적 내보내기 + Python Function 하나**입니다. `vercel.json`에 빌드 명령(`npm run build`), 출력 폴더(`out`), 함수 설정, 매일 도는 정리 Cron(`/api/cron/cleanup`)이 들어 있습니다. main 브랜치에 병합하면 Production에 배포됩니다.
+이 프로젝트는 **Next.js 정적 내보내기 + Python Function 하나**입니다. `vercel.json`에 빌드 명령(`npm run build`), 출력 폴더(`out`), 함수 설정, 매일 도는 정리 Cron(`/api/cron/cleanup`)이 들어 있습니다. 이 Cron은 오래된 작업 외에, 작업 기록이 없는 `transfers` 버킷의 고아 폴더(UUID 이름만)도 지웁니다. 서버는 받지 않은 임시 파일을 합쳐 900MB까지만 받고(초과하면 업로드 요청에 HTTP 507), 보안 헤더(`X-Frame-Options`, `Permissions-Policy`, `Strict-Transport-Security` 등)는 `vercel.json`에서 설정합니다. main 브랜치에 병합하면 Production에 배포됩니다.
 
 **Supabase**: 프로젝트를 만들고 `jobs`·`agents` 테이블, `claim_job()` 함수, 비공개 `transfers` 버킷을 둡니다. 모든 테이블에 RLS를 켜고, 서버 키로만 접근합니다. 무료 플랜은 파일당 50MB, Storage 전체 1GB 제한이 있어 조각 크기를 40MB로 정했습니다.
 
@@ -174,7 +175,7 @@ npm run build
 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-백엔드 테스트는 로그인·세션 만료·출처 검사·URL 검증·호출 제한, 대기열 등록·중복 방지·수신 후 삭제, 에이전트 인증·조각 업로드 URL·취소 충돌, 검색 정렬 전달, 오류 문구의 서명 URL 제거, 정리 Cron 인증을 확인합니다. Supabase와 YouTube 통신은 테스트에서 대체하므로 실제 다운로드 성공을 보장하지 않습니다.
+백엔드 테스트는 로그인·세션 만료·출처 검사·URL 검증·호출 제한, 대기열 등록·중복 방지·수신 후 삭제, 에이전트 인증·조각 업로드 URL·취소 충돌, 검색 정렬 전달, 오류 문구의 서명 URL 제거, 정리 Cron 인증, 서버 임시 공간 예산(507), 고아 폴더 정리, 보관함 동기화의 필드 보존·ID 검증, 요청 크기 검사, 로그인 IP 선택, 에이전트의 봇 확인 판단·썸네일 호스트 제한을 확인합니다. Supabase와 YouTube 통신은 테스트에서 대체하므로 실제 다운로드 성공을 보장하지 않습니다.
 
 앱의 순수 로직(대기열·정렬·구간·표기)은 `app/lib/*.test.ts`에서 Node 내장 테스트 러너로 확인합니다. TypeScript를 그대로 실행하므로 **Node 22.18 이상**(또는 23 이상)이 필요하고, GitHub Actions(`.github/workflows/ci.yml`)가 push·PR마다 타입 검사, `npm test`, Python 테스트를 돌립니다.
 
@@ -183,7 +184,8 @@ npm run build
 - iOS PWA는 백그라운드 다운로드가 불가능해, 앱이 열려 있을 때만 PC에서 처리된 곡을 받습니다.
 - 음악은 iPhone의 웹 저장소에만 있습니다. iOS 저장 공간 정리나 앱·웹사이트 데이터 삭제 시 사라질 수 있고, 백업·기기 간 동기화는 없습니다.
 - 업로드 시점은 YouTube의 “1년 전” 같은 문구를 환산한 대략적인 값입니다.
-- 로그인 호출 제한은 함수 인스턴스별입니다. 외부에 공개한다면 Vercel Firewall에서 별도 제한을 두세요.
+- 로그인 호출 제한은 함수 인스턴스별이며 IP는 `x-vercel-forwarded-for` → `x-real-ip` → `x-forwarded-for` 첫 값 순으로 봅니다. 전역 제한(전체 인스턴스 합산)은 Vercel Firewall의 Rate Limit 규칙으로 설정하세요.
+- Content-Security-Policy(CSP)는 설정하지 않았습니다. Next 정적 내보내기가 넣는 인라인 스크립트와 충돌하기 때문이며, nonce/해시 방식으로 바꾸는 작업이 필요합니다.
 - 개인용 앱입니다. 저장할 권리가 있는 콘텐츠만 이용하세요.
 
 참고: [yt-dlp](https://github.com/yt-dlp/yt-dlp), [Vercel Python 런타임](https://vercel.com/docs/functions/runtimes/python), [Supabase Storage](https://supabase.com/docs/guides/storage).

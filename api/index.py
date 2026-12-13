@@ -47,8 +47,9 @@ class LibTrack(BaseModel):
     codec:str|None=Field(default=None,max_length=20)
     trim_start:float|None=Field(default=None,ge=0,le=86400)
     trim_end:float|None=Field(default=None,gt=0,le=86400)
+PLAYLIST_ID=r'^[A-Za-z0-9_-]{1,64}$'
 class LibPlaylist(BaseModel):
-    id:str=Field(min_length=1,max_length=64)
+    id:str=Field(pattern=PLAYLIST_ID)
     name:str=Field(max_length=100)
     tracks:list[str]=Field(max_length=5000)
 class LibSync(BaseModel):
@@ -92,14 +93,25 @@ def canonical_url(value):
 
 @app.middleware('http')
 async def protection(request:Request,call_next):
-    if request.method=='POST':
+    if request.method in ('POST','PUT','PATCH'):
         origin=request.headers.get('origin')
         # Explicit trusted origin is required in production. Browser requests always send Origin.
         expected=os.getenv('APP_ORIGIN')
         if origin and origin!=(expected or str(request.base_url).rstrip('/')): return Response(status_code=403)
         # Library sync sends the whole list once on first backup; everything else is tiny.
         limit=512*1024 if request.url.path=='/api/library/sync' else 128*1024 if request.url.path=='/api/debug/playback' else 8192
-        if int(request.headers.get('content-length','0'))>limit: return Response(status_code=413)
+        length=request.headers.get('content-length')
+        if length is not None:
+            if not length.isascii() or not length.isdigit(): return Response(status_code=400)
+            if int(length)>limit: return Response(status_code=413)
+        else:
+            # No Content-Length (chunked): count the real bytes, never trust the header's absence.
+            chunks=[];total=0
+            async for chunk in request.stream():
+                total+=len(chunk)
+                if total>limit: return Response(status_code=413)
+                chunks.append(chunk)
+            request._body=b''.join(chunks)
     response=await call_next(request)
     response.headers['Cache-Control']='no-store'
     response.headers['X-Content-Type-Options']='nosniff'
@@ -117,9 +129,19 @@ def rate(key,limit,period=60):
     if count>=limit: raise HTTPException(429,'잠시 후 다시 시도해 주세요.')
     _attempts[key]=(start,count+1)
 
+def client_ip(request):
+    """Caller IP for rate limits: Vercel's own headers first (not client-settable), then proxies, then the socket."""
+    h=request.headers
+    for name in ('x-vercel-forwarded-for','x-real-ip'):
+        v=(h.get(name) or '').strip()
+        if v: return v.split(',')[0].strip()
+    v=(h.get('x-forwarded-for') or '').split(',')[0].strip()
+    if v: return v
+    return request.client.host if request.client else 'unknown'
+
 @app.post('/api/auth/login')
 async def login(body:Login,request:Request,response:Response):
-    configured(); rate('login:'+(request.client.host if request.client else 'unknown'),5,60)
+    configured(); rate('login:'+client_ip(request),5,60)
     try: await asyncio.to_thread(PasswordHasher().verify,os.environ['APP_PASSWORD_HASH'],body.password)
     except (VerificationError,InvalidHashError): raise HTTPException(401,'비밀번호를 확인해 주세요.')
     expiry=int(time.time())+TTL; value=f'{expiry}.{secrets.token_hex(16)}'
@@ -189,6 +211,13 @@ FAILED_DAYS=7     # by created_at
 QUEUED_DAYS=30    # by created_at
 LOG_DAYS=7        # playback_logs, by created_at
 SIGN_BATCH=200
+TRANSFER_BUDGET=900*1024*1024   # Supabase free plan Storage is 1GB; keep headroom for covers and metadata
+BUDGET_FULL='서버 임시 공간이 가득 찼어요. iPhone에서 앱을 열어 받은 곡이 정리되면 이어서 처리돼요.'
+
+def over_budget(used,size,budget=TRANSFER_BUDGET):
+    """True when `size` more bytes would not fit next to the other jobs' `used` bytes. A file that is
+    bigger than the whole budget on its own is let through (it could never fit, so it would wait forever)."""
+    return size<=budget and used+size>budget
 
 def supabase():
     url=os.getenv('SUPABASE_URL','').rstrip('/');key=os.getenv('SUPABASE_SECRET_KEY','')
@@ -276,7 +305,7 @@ async def create_job(body:JobIn,token=Depends(auth)):
     existing=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'video_id':'eq.'+video,'status':'in.(queued,processing,ready)'})
     if existing: return existing[0]
     row={'video_id':video,'title':body.title or 'YouTube '+video,'artist':body.artist,'duration':body.duration,
-         'thumbnail':body.thumbnail if (body.thumbnail or '').startswith('https://') else f'https://i.ytimg.com/vi/{video}/hqdefault.jpg'}
+         'thumbnail':f'https://i.ytimg.com/vi/{video}/hqdefault.jpg'}   # fixed host: the client's value is ignored
     rows=await sb('POST','/rest/v1/jobs',params={'select':JOB_FIELDS},json=row,headers={'Prefer':'return=representation'})
     return rows[0]
 
@@ -355,6 +384,9 @@ async def claim(request:Request,_=Depends(agent)):
 @app.post('/api/agent/jobs/{id}/uploads')
 async def agent_uploads(request:Request,id:str,body:Uploads,_=Depends(agent)):
     await agent_job(id);await touch_agent(request)
+    others=await sb('GET','/rest/v1/jobs',params={'select':'id,size','status':'in.(ready,processing)','size':'not.is.null','id':'neq.'+id})
+    used=sum(int(r.get('size') or 0) for r in others or [])
+    if over_budget(used,body.size): raise HTTPException(507,BUDGET_FULL)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'parts':body.parts,'size':body.size})
     return {'audio':[await signed_upload(p) for p in audio_paths(id,body.parts)],'cover':await signed_upload(id+'/cover.jpg')}
 
@@ -388,6 +420,28 @@ async def agent_fail(request:Request,id:str,body:Fail,_=Depends(agent)):
     await notify({'title':'저장 실패','body':f'{title} · 앱에서 다시 시도할 수 있어요.','tag':id})
     return {'ok':True}
 
+UUID_RE=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+
+async def remove_orphan_folders():
+    """Delete transfers/<job id>/ folders whose job row no longer exists. Only UUID-named folders; failures are logged."""
+    removed=0
+    try:
+        folders=[];offset=0
+        while offset<20000:
+            page=await sb('POST',f'/storage/v1/object/list/{BUCKET}',json={'prefix':'','limit':1000,'offset':offset}) or []
+            folders+=[o['name'] for o in page if isinstance(o.get('name'),str) and UUID_RE.fullmatch(o['name'])]
+            if len(page)<1000: break
+            offset+=1000
+        for i in range(0,len(folders),50):
+            batch=folders[i:i+50]
+            rows=await sb('GET','/rest/v1/jobs',params={'select':'id','id':'in.('+','.join(batch)+')'})
+            alive={r['id'] for r in rows or []}
+            gone=[f for f in batch if f not in alive]
+            if gone:
+                await remove_files(gone);removed+=len(gone)
+    except Exception as e: print('cleanup: orphan folders not cleaned',type(e).__name__,str(e)[:200],file=sys.stderr,flush=True)
+    return removed
+
 @app.get('/api/cron/cleanup')
 async def cleanup(request:Request):
     secret=os.getenv('CRON_SECRET','')
@@ -407,11 +461,12 @@ async def cleanup(request:Request):
             gone=[r['id'] for r in gone or []]   # only rows really deleted (a retried/changed row is skipped)
             deleted+=len(gone)
             if gone: await remove_files_quietly(gone)
+    orphans=await remove_orphan_folders()
     logs=True
     try: await sb('DELETE','/rest/v1/playback_logs',params={'created_at':'lt.'+before(LOG_DAYS)})
     except HTTPException as e:
         logs=False;print('cleanup: playback_logs not cleaned',e.status_code,file=sys.stderr,flush=True)
-    return {'deleted':deleted,'errors':errors,'logs_cleaned':logs}
+    return {'deleted':deleted,'errors':errors,'logs_cleaned':logs,'orphans_removed':orphans}
 
 # ---------------------------------------------------------------------------
 # Library backup: titles, artists and playlists only (never audio), so the
@@ -423,15 +478,22 @@ async def library(token=Depends(auth)):
     return {'tracks':tracks,'playlists':playlists}
 
 def in_list(values):
-    return 'in.('+','.join('"'+v.replace('"','')+'"' for v in values)+')'
+    return 'in.('+','.join('"'+v.replace('\\','\\\\').replace('"','\\"')+'"' for v in values)+')'
 
 @app.post('/api/library/sync')
 async def library_sync(body:LibSync,token=Depends(auth)):
     rate('library:'+token,120)
     for t in body.delete_tracks:
         if not re.fullmatch(VIDEO_ID,t): raise HTTPException(400,'잘못된 곡 ID입니다.')
+    for p in body.delete_playlists:
+        if not re.fullmatch(PLAYLIST_ID,p): raise HTTPException(400,'잘못된 재생목록 ID입니다.')
     merge={'Prefer':'resolution=merge-duplicates'}
-    if body.tracks: await sb('POST','/rest/v1/library_tracks',json=[t.model_dump() for t in body.tracks],headers=merge)
+    # Only fields the client really sent are written (an omitted field keeps its stored value);
+    # PostgREST needs identical keys per batch, so rows are grouped by their key set.
+    groups={}
+    for t in body.tracks:
+        row=t.model_dump(exclude_unset=True);groups.setdefault(tuple(sorted(row)),[]).append(row)
+    for rows in groups.values(): await sb('POST','/rest/v1/library_tracks',json=rows,headers=merge)
     if body.playlists: await sb('POST','/rest/v1/library_playlists',json=[p.model_dump() for p in body.playlists],headers=merge)
     for i in range(0,len(body.delete_tracks),100):
         await sb('DELETE','/rest/v1/library_tracks',params={'video_id':in_list(body.delete_tracks[i:i+100])})
@@ -486,14 +548,14 @@ async def notify(message):
         subject=os.getenv('APP_ORIGIN') or 'https://tunely-play.vercel.app'
         import httpx
         sent=0
-        async with httpx.AsyncClient(timeout=10) as c:
+        async with httpx.AsyncClient(timeout=5) as c:
             for sub in subs:
                 if not push.allowed_endpoint(sub['endpoint']): continue
                 url,headers,body=push.request(sub,message,subject)
-                try: r=await c.post(url,headers=headers,content=body)
-                except httpx.HTTPError as e:
+                try: r=await asyncio.wait_for(c.post(url,headers=headers,content=body),5)
+                except (httpx.HTTPError,asyncio.TimeoutError) as e:
                     print('push error',type(e).__name__,file=sys.stderr,flush=True); continue
-                if r.status_code in (404,410):
+                if r.status_code in (403,404,410):   # 403: the VAPID key changed since this device subscribed
                     await sb('DELETE','/rest/v1/push_subscriptions',params={'endpoint':'eq.'+sub['endpoint']})
                 elif r.status_code>=400: print('push',r.status_code,r.text[:200],file=sys.stderr,flush=True)
                 else: sent+=1

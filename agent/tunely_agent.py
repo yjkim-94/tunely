@@ -10,7 +10,8 @@ from pathlib import Path
 import requests, yt_dlp
 from dotenv import load_dotenv
 from loudness import MAX_MEASURE_SECONDS, compute_gain, parse_ebur128, plan_encode
-from pacing import HEARTBEAT_POLL, fail_message, heartbeat_due, idle_interval, retry_delay, should_retry
+from pacing import (BOT_FAIL_MESSAGE, HEARTBEAT_POLL, STORAGE_FULL_WAIT, THUMB_MAX_BYTES, bot_check_action, fail_message,
+                    heartbeat_due, idle_interval, is_bot_check, retry_delay, safe_thumbnail_url, should_retry)
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -22,6 +23,7 @@ CACHE_ROOT = Path(os.getenv('TUNELY_CACHE') or ROOT / 'tools' / 'cache')
 SERVER = os.getenv('TUNELY_URL', '').rstrip('/')
 TOKEN = os.getenv('AGENT_TOKEN', '')
 NAME = os.getenv('AGENT_NAME') or socket.gethostname()
+COOKIES_FILE = (os.getenv('COOKIES_FILE') or '').strip().strip('"')
 NORMALIZE = os.getenv('NORMALIZE_LOUDNESS', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 # YouTube changes often and yt-dlp follows quickly, so check while running too.
 UPDATE_EVERY = 6 * 3600     # idle check for new yt-dlp / agent code
@@ -37,6 +39,10 @@ FORMAT = 'bestaudio[ext=m4a]/bestaudio/best'
 
 class Cancelled(Exception):
     pass
+
+
+class StorageFull(Exception):
+    """HTTP 507 from /uploads: the server's temporary space is full (not a failure of this job)."""
 
 
 class CancelledAfterRetry(Cancelled):
@@ -92,6 +98,8 @@ def call(path, body=None, retry=False):
             continue
         if status == 409:
             raise (CancelledAfterRetry if attempt else Cancelled)()
+        if status == 507:
+            raise StorageFull()
         if retry and should_retry(status) and retry_delay(attempt) is not None:
             log(f'  서버 오류 {status}, 재시도합니다 ({path.split("/")[-1]})')
             time.sleep(retry_delay(attempt))
@@ -271,6 +279,19 @@ def upload(url, data, kind):
             time.sleep(5)
 
 
+def fetch_thumbnail(url):
+    """Image bytes from an allowed YouTube image host (no redirects, at most 5 MB), else None."""
+    with requests.get(url, timeout=20, stream=True, allow_redirects=False) as r:
+        if r.status_code != 200:
+            return None
+        data = bytearray()
+        for chunk in r.iter_content(65536):
+            data += chunk
+            if len(data) > THUMB_MAX_BYTES:
+                return None
+        return bytes(data)
+
+
 def process(job, folder):
     with Heartbeat(job['id']) as beat:
         return _process(job, folder, beat)
@@ -311,6 +332,11 @@ def _process(job, folder, beat):
             'fragment_retries': 3, 'format': FORMAT, 'outtmpl': str(folder / 'source.%(ext)s'),
             'progress_hooks': [hook], 'remote_components': ['ejs:github'],
             'cachedir': str(CACHE_ROOT / 'yt-dlp')}
+    if COOKIES_FILE:
+        if Path(COOKIES_FILE).is_file():
+            opts['cookiefile'] = COOKIES_FILE
+        else:
+            log('  COOKIES_FILE을 찾을 수 없어 쿠키 없이 진행합니다:', COOKIES_FILE)
     if deno():
         opts['js_runtimes'] = {'deno': {'path': deno()}}
     with yt_dlp.YoutubeDL(opts) as y:
@@ -356,12 +382,15 @@ def _process(job, folder, beat):
 
     cover = folder / 'cover.jpg'
     try:
-        thumb = info.get('thumbnail') or job.get('thumbnail')
+        thumb = next((u for u in (info.get('thumbnail'), job.get('thumbnail')) if safe_thumbnail_url(u)), None)
         if thumb:
             raw = folder / 'thumb'
-            raw.write_bytes(requests.get(thumb, timeout=20).content)
-            subprocess.run([ffmpeg(), '-nostdin', '-loglevel', 'error', '-y', '-i', str(raw),
-                            '-vf', "scale='min(640,iw)':-2", '-frames:v', '1', str(cover)], capture_output=True)
+            data = fetch_thumbnail(thumb)
+            if data:
+                raw.write_bytes(data)
+                # protocol_whitelist file: ffmpeg may only read this local file, never follow URLs inside it.
+                subprocess.run([ffmpeg(), '-nostdin', '-loglevel', 'error', '-y', '-protocol_whitelist', 'file', '-i', str(raw),
+                                '-vf', "scale='min(640,iw)':-2", '-frames:v', '1', str(cover)], capture_output=True)
     except Exception as e:
         log('  썸네일 실패(음원만 전송):', e)
 
@@ -399,7 +428,12 @@ def main():
     empty = 0                          # consecutive empty claims (idle polling backs off 5 -> 15 s)
     last_check = time.monotonic()      # the launcher just updated everything
     last_forced = 0.0
+    paused_until = 0.0                 # monotonic time before which no new job is taken
+    bot_counts = {}                    # job id -> consecutive YouTube bot checks
     while True:
+        if time.monotonic() < paused_until:
+            time.sleep(min(30, paused_until - time.monotonic()))
+            continue
         try:
             job = call('claim').get('job')
         except requests.RequestException as e:
@@ -426,7 +460,17 @@ def main():
         folder = Path(tempfile.mkdtemp(prefix='tunely-', dir=TMP_ROOT))
         try:
             size, parts = process(job, folder)
+            bot_counts.pop(job['id'], None)
             log(f'  완료 · {size / 1024 / 1024:.1f} MB · {parts}개 조각 업로드')
+        except StorageFull:
+            # Not a failure: put the job back and wait for the phone to receive (and thereby free) songs.
+            log('  서버 임시 공간이 가득 찼어요. iPhone에서 앱을 열어 받은 곡이 정리되면 이어서 처리돼요.')
+            log(f'  이 곡은 대기열로 되돌리고 {STORAGE_FULL_WAIT // 60}분 뒤에 다시 시도합니다.')
+            try:
+                call(f'jobs/{job["id"]}/requeue', retry=True)
+            except Exception:
+                pass
+            paused_until = time.monotonic() + STORAGE_FULL_WAIT
         except CancelledAfterRetry:
             log('  재시도 중 서버가 작업을 받지 않았어요(이미 처리됐거나 취소된 작업일 수 있음).')
         except Cancelled:
@@ -442,10 +486,27 @@ def main():
                 prefix = '서버 연결 실패'
             else:
                 prefix = '처리 실패'
+            if is_bot_check(str(e)):
+                bot_counts[job['id']] = bot_counts.get(job['id'], 0) + 1
+                action, pause = bot_check_action(bot_counts[job['id']])
+                paused_until = time.monotonic() + pause
+                log(f'  YouTube가 봇 확인을 요구했어요({bot_counts[job["id"]]}번째). 새 작업을 {pause // 60}분 쉽니다.')
+                if not COOKIES_FILE:
+                    log('  해결: 브라우저에서 내보낸 cookies.txt 경로를 agent/.env의 COOKIES_FILE에 지정하세요.')
+                if action == 'requeue':
+                    try:
+                        call(f'jobs/{job["id"]}/requeue', retry=True)
+                        log('  이 곡은 대기열로 되돌렸어요.')
+                    except Exception:
+                        pass
+                    continue
+                bot_counts.pop(job['id'], None)
+                detail = BOT_FAIL_MESSAGE
+                prefix = ''
             msg = fail_message(prefix, detail)
             log('  실패:', msg)
             # A download error is often YouTube changing something; a newer yt-dlp may fix it.
-            if isinstance(e, yt_dlp.utils.DownloadError) and time.monotonic() - last_forced > FORCED_UPDATE_GAP:
+            if isinstance(e, yt_dlp.utils.DownloadError) and not is_bot_check(str(e)) and time.monotonic() - last_forced > FORCED_UPDATE_GAP:
                 last_forced = time.monotonic()
                 log('  yt-dlp 새 버전을 확인합니다…')
                 if update_ytdlp():
