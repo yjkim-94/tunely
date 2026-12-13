@@ -1,5 +1,6 @@
 "use client";
 import {
+  useEffect,
   useRef,
   useState,
   type CSSProperties,
@@ -8,12 +9,20 @@ import {
 } from "react";
 
 /**
- * Drag-to-reorder for a vertical list (DESIGN.md 8.4). The row's grip button is dragged with
+ * Drag-to-reorder for a vertical list (DESIGN.md 8.2). The row's grip button is dragged with
  * pointer events; the grip also takes ArrowUp/ArrowDown for a one-step move (keyboard and
  * screen readers). `scope` tells lists apart; `ids` is the current order of the rows shown.
  */
 type Drag = { id: string; from: number; to: number; dy: number };
-type Start = { id: string; from: number; y: number; mids: number[]; h: number };
+type Start = {
+  id: string;
+  from: number;
+  to: number;
+  key: string;
+  y: number;
+  mids: number[];
+  h: number;
+};
 
 const move = <T,>(arr: T[], from: number, to: number) => {
   const a = [...arr];
@@ -41,11 +50,19 @@ export function useReorder(
 
   const finish = (commit: boolean) => {
     const s = start.current;
-    const d = drag;
     start.current = null;
     setDrag(null);
-    if (commit && s && d && d.to !== d.from) onChange(move(ids, d.from, d.to));
+    // `to` lives in the ref: the drag state seen by this closure can be one move behind.
+    if (commit && s && s.to !== s.from) onChange(move(ids, s.from, s.to));
   };
+  // The list changed under the finger (song added/removed/reordered): drop the drag.
+  const key = ids.join("|");
+  useEffect(() => {
+    if (start.current && start.current.key !== key) {
+      start.current = null;
+      setDrag(null);
+    }
+  }, [key]);
 
   /** Spread onto the row element. */
   const rowProps = (id: string, className: string) => {
@@ -93,6 +110,8 @@ export function useReorder(
       start.current = {
         id,
         from,
+        to: from,
+        key,
         y: e.clientY,
         mids: rects.map((r) => r.top + r.height / 2),
         h: rects[from].height,
@@ -109,6 +128,7 @@ export function useReorder(
         if (j > s.from && center > m) to = Math.max(to, j);
         if (j < s.from && center < m) to = Math.min(to, j);
       });
+      s.to = to;
       setDrag({ id: s.id, from: s.from, to, dy });
     },
     onPointerUp: () => finish(true),
