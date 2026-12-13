@@ -38,6 +38,11 @@ class StateFileTest(unittest.TestCase):
         self.assertEqual(load_state(d / 'nope.json'), empty)
         save_state(d / 'sub' / 's.json', 123.5, {'a': 2})
         self.assertEqual(load_state(d / 'sub' / 's.json'), {'pause_until': 123.5, 'bot_counts': {'a': 2}})
+        import time
+        save_state(d / 's2.json', time.time() + 10 * 86400, {})
+        self.assertLessEqual(load_state(d / 's2.json')['pause_until'], time.time() + BOT_PAUSE + 1)
+        save_state(d / 's3.json', time.time() + 60, {})
+        self.assertAlmostEqual(load_state(d / 's3.json')['pause_until'], time.time() + 60, delta=2)
         for bad in ['{not json', '[]', '{"pause_until": "x"}', '{"bot_counts": 5}']:
             (d / 'bad.json').write_text(bad)
             self.assertEqual(load_state(d / 'bad.json'), empty, bad)

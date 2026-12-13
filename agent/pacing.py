@@ -91,7 +91,9 @@ def load_state(path):
     try:
         d = json.loads(open(path, encoding='utf-8').read())
         counts = {str(k): int(v) for k, v in (d.get('bot_counts') or {}).items() if int(v) > 0}
-        return {'pause_until': float(d.get('pause_until') or 0), 'bot_counts': counts}
+        import time
+        # A bad clock or an edited file must not freeze the agent for longer than one pause.
+        return {'pause_until': min(float(d.get('pause_until') or 0), time.time() + BOT_PAUSE), 'bot_counts': counts}
     except (OSError, ValueError, TypeError, AttributeError):
         return {'pause_until': 0.0, 'bot_counts': {}}
 

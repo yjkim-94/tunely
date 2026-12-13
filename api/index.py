@@ -374,7 +374,9 @@ async def agent_job(id,status='processing'):
 async def claim(request:Request,_=Depends(agent)):
     await touch_agent(request)   # idle polling keeps the PC "online" too
     # Do not hand out work while the temporary space is (nearly) full: the upload would only be refused (507).
-    held=await sb('GET','/rest/v1/jobs',params={'select':'id,size','status':'in.(ready,processing)','size':'not.is.null'})
+    # Processing rows older than claim_job's 15-minute reclaim (updated_at) are stale and not counted.
+    fresh=datetime.fromtimestamp(time.time()-15*60,timezone.utc).isoformat()
+    held=await sb('GET','/rest/v1/jobs',params={'select':'id,size','size':'not.is.null','or':f'(status.eq.ready,and(status.eq.processing,updated_at.gte.{fresh}))'})
     if sum(int(r.get('size') or 0) for r in held or [])>=TRANSFER_BUDGET-CLAIM_MARGIN: return {'job':None}
     rows=await sb('POST','/rest/v1/rpc/claim_job',json={'agent':agent_name(request)})
     if not rows: return {'job':None}
@@ -391,13 +393,13 @@ async def agent_uploads(request:Request,id:str,body:Uploads,_=Depends(agent)):
     others=await sb('GET','/rest/v1/jobs',params={'select':'id,size','status':'in.(ready,processing)','size':'not.is.null','id':'neq.'+id})
     used=sum(int(r.get('size') or 0) for r in others or [])
     if over_budget(used,body.size): raise HTTPException(507,BUDGET_FULL)
-    await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'parts':body.parts,'size':body.size})
+    await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'parts':body.parts,'size':body.size,'updated_at':'now'})
     return {'audio':[await signed_upload(p) for p in audio_paths(id,body.parts)],'cover':await signed_upload(id+'/cover.jpg')}
 
 @app.post('/api/agent/jobs/{id}/progress')
 async def agent_progress(request:Request,id:str,body:Progress,_=Depends(agent)):
     await agent_job(id);await touch_agent(request)
-    await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'stage':body.stage,'progress':body.percent})
+    await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'stage':body.stage,'progress':body.percent,'updated_at':'now'})
     return {'ok':True}
 
 @app.post('/api/agent/jobs/{id}/complete')

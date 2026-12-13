@@ -1,4 +1,4 @@
-import asyncio, os, unittest
+import asyncio, os, time, unittest
 from unittest.mock import patch
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -47,7 +47,7 @@ class ApiHardeningTest(unittest.TestCase):
             with patch('api.index.sb', fake):
                 r = self.c.post(f'/api/agent/jobs/{JOB}/uploads', json={'parts': 3, 'size': size}, headers=AGENT)
             self.assertEqual(r.status_code, 200)
-            self.assertEqual([c for c in fake.calls if c[0] == 'PATCH'][0][2]['json'], {'parts': 3, 'size': size})
+            self.assertEqual([c for c in fake.calls if c[0] == 'PATCH'][0][2]['json'], {'parts': 3, 'size': size, 'updated_at': 'now'})
 
     def test_claim_is_gated_by_budget(self):
         claim=[{'id':JOB,'video_id':'QfzmglQwSCk','title':'t','artist':'a','duration':1,'thumbnail':None}]
@@ -58,6 +58,25 @@ class ApiHardeningTest(unittest.TestCase):
             self.assertEqual(r['job'] is None,expect)
             self.assertEqual('/rest/v1/rpc/claim_job' in [c[1] for c in fake.calls],not expect)
             self.assertIn(('POST','/rest/v1/agents'),[c[:2] for c in fake.calls])   # PC still shows online
+
+    def test_claim_gate_ignores_stale_processing_rows(self):
+        fake=FakeSupabase(existing=[],claim=[])
+        with patch('api.index.sb',fake):
+            self.c.post('/api/agent/claim',headers=AGENT)
+        q=[c for c in fake.calls if c[:2]==('GET','/rest/v1/jobs')][0][2]['params']
+        self.assertIn('status.eq.ready',q['or']);self.assertIn('and(status.eq.processing,updated_at.gte.',q['or'])
+        from datetime import datetime
+        ts=q['or'].split('updated_at.gte.')[1].rstrip(')')
+        self.assertAlmostEqual(time.time()-datetime.fromisoformat(ts).timestamp(),900,delta=5)
+
+    def test_progress_and_uploads_refresh_updated_at(self):
+        fake=FakeSupabase(existing=[{'id':JOB}])
+        with patch('api.index.sb',fake):
+            self.assertEqual(self.c.post(f'/api/agent/jobs/{JOB}/progress',json={'stage':'다운로드','percent':5},headers=AGENT).status_code,200)
+            self.assertEqual(self.c.post(f'/api/agent/jobs/{JOB}/uploads',json={'parts':1,'size':MB},headers=AGENT).status_code,200)
+        patches=[c[2]['json'] for c in fake.calls if c[0]=='PATCH']
+        self.assertEqual(len(patches),2)
+        for p in patches: self.assertEqual(p['updated_at'],'now')
 
     # C2
     def test_cleanup_removes_orphan_folders_only(self):
