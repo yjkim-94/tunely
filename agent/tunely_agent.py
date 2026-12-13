@@ -5,11 +5,12 @@ yt-dlp on this PC's home network, converts it to M4A with FFmpeg and uploads
 the result to temporary storage. The iPhone app picks it up from there.
 Run with run-agent.bat in the repository root. Stop with Ctrl+C.
 """
-import os, re, shutil, socket, subprocess, sys, tempfile, time, unicodedata
+import os, re, shutil, socket, subprocess, sys, tempfile, threading, time, unicodedata
 from pathlib import Path
 import requests, yt_dlp
 from dotenv import load_dotenv
 from loudness import MAX_MEASURE_SECONDS, compute_gain, parse_ebur128, plan_encode
+from pacing import HEARTBEAT_EVERY, fail_message, idle_interval, retry_delay, should_retry
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -21,7 +22,6 @@ CACHE_ROOT = Path(os.getenv('TUNELY_CACHE') or ROOT / 'tools' / 'cache')
 SERVER = os.getenv('TUNELY_URL', '').rstrip('/')
 TOKEN = os.getenv('AGENT_TOKEN', '')
 NAME = os.getenv('AGENT_NAME') or socket.gethostname()
-POLL = 5
 NORMALIZE = os.getenv('NORMALIZE_LOUDNESS', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 # YouTube changes often and yt-dlp follows quickly, so check while running too.
 UPDATE_EVERY = 6 * 3600     # idle check for new yt-dlp / agent code
@@ -70,13 +70,69 @@ def log(*a):
     print(time.strftime('[%H:%M:%S]'), *a, flush=True)
 
 
-def call(path, body=None):
-    r = requests.post(SERVER + '/api/agent/' + path, json=body or {}, timeout=30,
-                      headers={'Authorization': 'Bearer ' + TOKEN, 'X-Agent-Name': NAME, 'X-Agent-Version': '2'})
-    if r.status_code == 409:
-        raise Cancelled()
-    r.raise_for_status()
-    return r.json()
+def call(path, body=None, retry=False):
+    """POST to the server. 409 = cancelled (never retried). With retry=True, connection errors
+    and 5xx are retried after 2, 5 and 15 seconds."""
+    attempt = 0
+    while True:
+        try:
+            r = requests.post(SERVER + '/api/agent/' + path, json=body or {}, timeout=30,
+                              headers={'Authorization': 'Bearer ' + TOKEN, 'X-Agent-Name': NAME, 'X-Agent-Version': '2'})
+            status = r.status_code
+        except requests.RequestException as e:
+            if not retry or retry_delay(attempt) is None:
+                raise
+            log(f'  서버 연결 실패, 재시도합니다 ({path.split("/")[-1]}):', str(e)[:100])
+            time.sleep(retry_delay(attempt))
+            attempt += 1
+            continue
+        if status == 409:
+            raise Cancelled()
+        if retry and should_retry(status) and retry_delay(attempt) is not None:
+            log(f'  서버 오류 {status}, 재시도합니다 ({path.split("/")[-1]})')
+            time.sleep(retry_delay(attempt))
+            attempt += 1
+            continue
+        r.raise_for_status()
+        return r.json()
+
+
+class Heartbeat:
+    """While a job runs, re-send the last progress every 20 s so the server keeps showing the PC
+    as online during long silent steps (loudness, conversion, waveform, upload). Best-effort."""
+
+    def __init__(self, jid):
+        self.jid = jid
+        self.state = {'stage': '다운로드', 'percent': None}
+        self.sent = time.monotonic()
+        self.cancelled = False
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def update(self, stage, percent):
+        self.state = {'stage': stage, 'percent': percent}
+        self.sent = time.monotonic()
+
+    def _run(self):
+        while not self._stop.wait(HEARTBEAT_EVERY):
+            if time.monotonic() - self.sent < HEARTBEAT_EVERY:
+                continue
+            try:
+                call(f'jobs/{self.jid}/progress', self.state)
+                self.sent = time.monotonic()
+            except Cancelled:
+                self.cancelled = True
+                return
+            except Exception:
+                pass
+
+    def __enter__(self):
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join(timeout=5)
 
 
 def ffmpeg():
@@ -212,15 +268,29 @@ def upload(url, data, kind):
 
 
 def process(job, folder):
+    with Heartbeat(job['id']) as beat:
+        return _process(job, folder, beat)
+
+
+def _process(job, folder, beat):
     jid = job['id']
     last = [0.0]
 
     def report(stage, percent=None, force=False, detail=''):
         text = stage + ' ' * max(1, 9 - _width(stage)) + f'{bar(percent)} ' + (f'{percent:3d}%' if percent is not None else '  …') + (f'  {detail}' if detail else '')
         show(text, force or percent == 100)
+        if beat.cancelled:
+            raise Cancelled()
         if force or time.monotonic() - last[0] > 3:
             last[0] = time.monotonic()
-            call(f'jobs/{jid}/progress', {'stage': stage, 'percent': percent})
+            # Progress is best-effort: only a cancel (409) stops the job; other errors are logged and ignored.
+            try:
+                call(f'jobs/{jid}/progress', {'stage': stage, 'percent': percent})
+                beat.update(stage, percent)
+            except Cancelled:
+                raise
+            except Exception as e:
+                log('  진행률 보고 실패(처리는 계속):', str(e)[:100])
 
     def hook(d):
         if d.get('status') == 'downloading':
@@ -293,7 +363,7 @@ def process(job, folder):
 
     size = audio.stat().st_size
     parts = -(-size // CHUNK)
-    urls = call(f'jobs/{jid}/uploads', {'parts': parts, 'size': size})
+    urls = call(f'jobs/{jid}/uploads', {'parts': parts, 'size': size}, retry=True)
     with audio.open('rb') as f:
         for i, url in enumerate(urls['audio']):
             report('업로드', round(i / parts * 100), True, f'조각 {i + 1}/{parts} · 전체 {size / 2**20:.1f} MB')
@@ -307,7 +377,8 @@ def process(job, folder):
                                   'peaks': peaks,
                                   # 'aac' = YouTube's AAC stream copied as is; 'aac+vol' = AAC re-encoded with gain
                                   # (no 'AAC 원본' badge); otherwise the codec we converted from.
-                                  'source_codec': plan['source_codec'] or (info.get('acodec') or 'unknown').split('.')[0][:20]})
+                                  'source_codec': plan['source_codec'] or (info.get('acodec') or 'unknown').split('.')[0][:20]},
+         retry=True)
     return size, parts
 
 
@@ -321,6 +392,7 @@ def main():
     log(f'yt-dlp {yt_dlp.version.__version__} · Deno {"있음" if deno() else "없음(설치 권장)"} · FFmpeg {ffmpeg()}')
     log(f'임시 폴더 {TMP_ROOT}')
     idle = False
+    empty = 0                          # consecutive empty claims (idle polling backs off 5 -> 15 s)
     last_check = time.monotonic()      # the launcher just updated everything
     last_forced = 0.0
     while True:
@@ -341,9 +413,11 @@ def main():
                     sys.exit(EXIT_RELAUNCH)
                 if update_ytdlp():
                     sys.exit(EXIT_RESTART)
-            time.sleep(POLL)
+            time.sleep(idle_interval(empty))
+            empty += 1
             continue
         idle = False
+        empty = 0
         log(f'처리 시작: {job["title"]} ({job["url"]})')
         folder = Path(tempfile.mkdtemp(prefix='tunely-', dir=TMP_ROOT))
         try:
@@ -353,7 +427,14 @@ def main():
             log('  iPhone에서 취소된 작업입니다.')
         except Exception as e:
             # Never store signed URLs (they carry upload tokens) in logs or the DB.
-            msg = re.sub(r'https?://\S+', '[URL]', str(e).replace('\x1b', ''))[-400:] or '처리 실패'
+            detail = re.sub(r'https?://\S+', '[URL]', str(e).replace('\x1b', ''))[-350:]
+            if isinstance(e, yt_dlp.utils.DownloadError):
+                prefix = 'YouTube 다운로드 실패'
+            elif isinstance(e, requests.RequestException):
+                prefix = '서버 연결 실패'
+            else:
+                prefix = '처리 실패'
+            msg = fail_message(prefix, detail)
             log('  실패:', msg)
             # A download error is often YouTube changing something; a newer yt-dlp may fix it.
             if isinstance(e, yt_dlp.utils.DownloadError) and time.monotonic() - last_forced > FORCED_UPDATE_GAP:
@@ -368,7 +449,7 @@ def main():
                     shutil.rmtree(folder, ignore_errors=True)
                     sys.exit(EXIT_RESTART)
             try:
-                call(f'jobs/{job["id"]}/fail', {'error': msg})
+                call(f'jobs/{job["id"]}/fail', {'error': msg}, retry=True)
             except Exception:
                 pass
         finally:
