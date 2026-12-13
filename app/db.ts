@@ -22,12 +22,15 @@ export type Track = {
   added: number;
 };
 export type Part = { track: string; index: number; blob: Blob };
+/** Play statistics live in their own table so `tracks` records (and their audio Blobs) are never rewritten. */
+export type Play = { id: string; count: number; last: number };
 export type Playlist = { id: string; name: string; tracks: string[] };
 class MusicDB extends Dexie {
   tracks!: Table<Track, string>;
   playlists!: Table<Playlist, string>;
   settings!: Table<{ key: string; value: unknown }, string>;
   parts!: Table<Part, [string, number]>;
+  plays!: Table<Play, string>;
   constructor() {
     // Keep the existing local database name to preserve previously saved music.
     super("soriham");
@@ -37,6 +40,7 @@ class MusicDB extends Dexie {
       settings: "key",
     });
     this.version(2).stores({ parts: "[track+index], track" });
+    this.version(3).stores({ plays: "id" });
   }
 }
 export const db = new MusicDB();
@@ -66,11 +70,19 @@ export async function trackAudio(t: Track): Promise<Blob> {
   );
 }
 export async function removeTracks(ids: string[]) {
-  await db.transaction("rw", db.tracks, db.playlists, db.parts, async () => {
-    await db.tracks.bulkDelete(ids);
-    await db.parts.where("track").anyOf(ids).delete();
-    await db.playlists.toCollection().modify((p) => {
-      p.tracks = p.tracks.filter((id) => !ids.includes(id));
-    });
-  });
+  await db.transaction(
+    "rw",
+    db.tracks,
+    db.playlists,
+    db.parts,
+    db.plays,
+    async () => {
+      await db.tracks.bulkDelete(ids);
+      await db.plays.bulkDelete(ids);
+      await db.parts.where("track").anyOf(ids).delete();
+      await db.playlists.toCollection().modify((p) => {
+        p.tracks = p.tracks.filter((id) => !ids.includes(id));
+      });
+    },
+  );
 }

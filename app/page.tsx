@@ -29,6 +29,7 @@ import {
   MoreHorizontal,
   RotateCcw,
   RotateCw,
+  GripVertical,
 } from "./icons";
 import {
   ACCENTS,
@@ -50,6 +51,7 @@ import {
   trackSize,
   type Track,
   type Playlist,
+  type Play as PlayStat,
 } from "./db";
 import {
   flushLibrary,
@@ -62,6 +64,7 @@ import {
 import { Cover } from "./cover";
 import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
+import { useReorder } from "./reorder";
 
 if (typeof window !== "undefined") installSyncHooks();
 type LibTrack = {
@@ -159,6 +162,8 @@ type Saved = {
   id?: string;
   position: number;
   queue: string[];
+  /** Order before shuffling; absent in values saved by older versions. */
+  base?: string[];
   shuffle: boolean;
   repeat: "off" | "all" | "one";
   speed: number;
@@ -166,6 +171,7 @@ type Saved = {
 const emptySaved: Saved = {
   position: 0,
   queue: [],
+  base: [],
   shuffle: false,
   repeat: "off",
   speed: 1,
@@ -178,6 +184,27 @@ const bytes = (n: number) =>
     : `${(n / 1024 ** 2).toFixed(1)} MB`;
 const errorText = (e: unknown) =>
   e instanceof Error ? e.message : "작업 중 오류가 발생했습니다.";
+// Fisher–Yates
+const shuffled = <T,>(arr: T[]) => {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+};
+type Notice = { text: string; action?: { label: string; run: () => void } };
+type Sleep = { mode: "time"; min: number; endAt: number } | { mode: "track" };
+const SLEEP_OPTIONS: [string, string][] = [
+  ["off", "끄기"],
+  ["15", "15분"],
+  ["30", "30분"],
+  ["45", "45분"],
+  ["60", "1시간"],
+  ["track", "이 곡 끝나면"],
+];
+const SORTS = ["new", "old", "title", "artist", "most", "recent"];
+const SEARCH_HISTORY_MAX = 10;
 async function api(
   path: string,
   body?: unknown,
@@ -241,7 +268,12 @@ export default function Home() {
     [lists, setLists] = useState<Playlist[]>([]),
     [activeList, setActiveList] = useState<string>(),
     [filter, setFilter] = useState(""),
-    [sort, setSort] = useState("new");
+    [sort, setSortState] = useState("new"),
+    [plays, setPlays] = useState<Record<string, PlayStat>>({}),
+    [listEdit, setListEdit] = useState<{ id: string; name: string } | null>(
+      null,
+    ),
+    [history, setHistory] = useState<string[]>([]);
   const [query, setQuery] = useState(""),
     [results, setResults] = useState<Result[]>([]),
     [searched, setSearched] = useState(false),
@@ -300,7 +332,7 @@ export default function Home() {
   const serverMeta = useRef(new Map<string, LibTrack>());
   const [selected, setSelected] = useState<string[]>([]),
     [selectionMode, setSelectionMode] = useState(false),
-    [notice, setNotice] = useState(""),
+    [notice, setNoticeState] = useState<Notice | null>(null),
     [offline, setOffline] = useState(false),
     [persistent, setPersistent] = useState<boolean>(),
     [storage, setStorage] = useState({ usage: 0, quota: 0 });
@@ -308,8 +340,11 @@ export default function Home() {
     [playing, setPlaying] = useState(false),
     [position, setPosition] = useState(0),
     [duration, setDuration] = useState(0),
-    [queue, setQueue] = useState<string[]>([]),
-    [shuffle, setShuffle] = useState(false),
+    [queue, setQueueState] = useState<string[]>([]),
+    [baseQueue, setBaseState] = useState<string[]>([]),
+    [shuffle, setShuffleState] = useState(false),
+    [sleep, setSleepState] = useState<Sleep | null>(null),
+    [, setSleepTick] = useState(0),
     [repeat, setRepeat] = useState<Saved["repeat"]>("off"),
     [speed, setSpeed] = useState(1),
     [expanded, setExpanded] = useState(false),
@@ -321,6 +356,40 @@ export default function Home() {
     [picks, setPicks] = useState<string[]>([]),
     [pickFilter, setPickFilter] = useState(""),
     [health, setHealth] = useState("");
+  /** A plain string shows a toast; an object may carry one action button (e.g. 되돌리기). */
+  const setNotice = useCallback((n: string | Notice) => {
+    setNoticeState(typeof n === "string" ? (n ? { text: n } : null) : n);
+  }, []);
+  // Source of truth for the play order: `queue` is the order actually played (shuffled when
+  // shuffle is on), `base` the order before shuffling. State mirrors them for rendering/saving.
+  const queueRef = useRef<string[]>([]),
+    baseRef = useRef<string[]>([]),
+    shuffleRef = useRef(false),
+    sleepRef = useRef<Sleep | null>(null),
+    pendingDelete = useRef(new Set<string>()),
+    pendingTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined),
+    playAcc = useRef({ id: "", secs: 0, last: -1, counted: false });
+  const applyQueue = useCallback((q: string[], base?: string[]) => {
+    const uq = [...new Set(q)];
+    // With shuffle off the base order is the queue itself.
+    const ub = shuffleRef.current ? [...new Set(base ?? baseRef.current)] : uq;
+    queueRef.current = uq;
+    baseRef.current = ub;
+    setQueueState(uq);
+    setBaseState(ub);
+  }, []);
+  const setShuffle = useCallback((on: boolean) => {
+    shuffleRef.current = on;
+    setShuffleState(on);
+  }, []);
+  const setSleep = useCallback((v: Sleep | null) => {
+    sleepRef.current = v;
+    setSleepState(v);
+  }, []);
+  const changeSort = (v: string) => {
+    setSortState(v);
+    void setSetting("library-sort", v);
+  };
   const audio = useRef<HTMLAudioElement>(null),
     blobUrl = useRef<string | undefined>(undefined),
     abort = useRef<AbortController | undefined>(undefined),
@@ -330,8 +399,16 @@ export default function Home() {
     seekRef = useRef<number | null>(null),
     lastSave = useRef(0);
   const refresh = useCallback(async () => {
-    setTracks(await db.tracks.toArray());
+    // Songs waiting for a 되돌리기 are hidden at once but only removed from the DB later.
+    setTracks(
+      (await db.tracks.toArray()).filter(
+        (t) => !pendingDelete.current.has(t.id),
+      ),
+    );
     setLists(await db.playlists.toArray());
+    setPlays(
+      Object.fromEntries((await db.plays.toArray()).map((p) => [p.id, p])),
+    );
     void navigator.storage
       ?.estimate?.()
       .then((e) => setStorage({ usage: e.usage || 0, quota: e.quota || 0 }))
@@ -363,11 +440,14 @@ export default function Home() {
         setInitPhase("설정을 불러오고 있어요");
         const s = await setting<Saved>("player", emptySaved);
         savedRef.current = s;
-        setQueue(s.queue);
         setShuffle(s.shuffle);
+        applyQueue(s.queue, s.base ?? s.queue);
         setRepeat(s.repeat);
         setSpeed(s.speed);
         setPosition(s.position);
+        const savedSort = await setting("library-sort", "new");
+        if (SORTS.includes(savedSort)) setSortState(savedSort);
+        setHistory(await setting<string[]>("search-history", []));
         if (s.id) {
           const t = await db.tracks.get(s.id);
           if (t) {
@@ -416,12 +496,12 @@ export default function Home() {
       window.removeEventListener("online", network);
       window.removeEventListener("offline", network);
     };
-  }, [refresh]);
+  }, [refresh, applyQueue, setShuffle, setNotice]);
   useEffect(() => {
     if (!notice) return;
-    const t = setTimeout(() => setNotice(""), 6000);
+    const t = setTimeout(() => setNotice(""), notice.action ? 8000 : 6000);
     return () => clearTimeout(t);
-  }, [notice]);
+  }, [notice, setNotice]);
   useEffect(() => {
     if (!auth || !expires) return;
     const check = () => {
@@ -442,11 +522,12 @@ export default function Home() {
       id: current?.id,
       position,
       queue,
+      base: baseQueue,
       shuffle,
       repeat,
       speed,
     };
-  }, [current, position, queue, shuffle, repeat, speed]);
+  }, [current, position, queue, baseQueue, shuffle, repeat, speed]);
   useEffect(() => {
     const save = () => {
       void setSetting("player", savedRef.current);
@@ -517,8 +598,7 @@ export default function Home() {
   );
   const persistPlayer = () => void setSetting("player", savedRef.current);
   const playTrack = useCallback(
-    async (t: Track, ids?: string[]) => {
-      if (ids) setQueue(ids);
+    async (t: Track) => {
       if (current?.id === t.id) {
         try {
           await audio.current?.play();
@@ -531,18 +611,143 @@ export default function Home() {
       setPosition(0);
       setCurrent(t);
     },
-    [current?.id, auth, ready],
+    [current?.id, auth, ready, setNotice],
   );
   const playOnLoad = useRef(false);
+  /** Play `t` now. With `ids` the list becomes the queue (shuffled after `t` when shuffle is on). */
   const startTrack = (t: Track, ids?: string[]) => {
     playOnLoad.current = true;
-    void playTrack(t, ids);
+    if (ids) {
+      const base = [...new Set(ids)];
+      if (!base.includes(t.id)) base.unshift(t.id);
+      applyQueue(
+        shuffleRef.current
+          ? [t.id, ...shuffled(base.filter((id) => id !== t.id))]
+          : base,
+        base,
+      );
+      plog("queue-start", {
+        id: t.id,
+        q: base.length,
+        shuffle: shuffleRef.current,
+      });
+    }
+    void playTrack(t);
+  };
+  /** 셔플 재생: turn shuffle on and start from a random song of `ids`. */
+  const startShuffled = (ids: string[]) => {
+    const list = ids.filter((id) => tracks.some((t) => t.id === id));
+    if (!list.length) return;
+    setShuffle(true);
+    const t = tracks.find(
+      (x) => x.id === list[Math.floor(Math.random() * list.length)],
+    );
+    if (t) startTrack(t, list);
+  };
+  const toggleShuffle = () => {
+    const q = queueRef.current;
+    const cur = current?.id;
+    if (!shuffleRef.current) {
+      shuffleRef.current = true;
+      applyQueue(
+        cur && q.includes(cur)
+          ? [cur, ...shuffled(q.filter((id) => id !== cur))]
+          : shuffled(q),
+        q,
+      );
+    } else {
+      const inQ = new Set(q);
+      const inBase = new Set(baseRef.current);
+      const restored = [
+        ...baseRef.current.filter((id) => inQ.has(id)),
+        ...q.filter((id) => !inBase.has(id)),
+      ];
+      shuffleRef.current = false;
+      applyQueue(restored);
+    }
+    setShuffleState(shuffleRef.current);
+    plog("shuffle", { on: shuffleRef.current, q: queueRef.current.length });
+  };
+  /** Queue edits. Shuffle keeps `base` in step so turning it off restores a sensible order. */
+  const queueInsert = (ids: string[], where: "next" | "end") => {
+    const cur = current?.id;
+    const uniq = [...new Set(ids)].filter((id) => id !== cur);
+    if (!uniq.length) {
+      setNotice(cur && ids.includes(cur) ? "지금 재생 중인 곡이에요." : "");
+      return;
+    }
+    if (!cur && where === "next") {
+      const first = tracks.find((t) => t.id === uniq[0]);
+      if (first) startTrack(first, uniq);
+    } else {
+      const place = (arr: string[]) => {
+        const rest = arr.filter((id) => !uniq.includes(id));
+        if (where === "end") return [...rest, ...uniq];
+        rest.splice(rest.indexOf(cur || "") + 1, 0, ...uniq);
+        return rest;
+      };
+      applyQueue(place(queueRef.current), place(baseRef.current));
+    }
+    plog("queue-add", { where, n: uniq.length });
+    setNotice(
+      where === "next"
+        ? `${uniq.length}곡을 다음에 재생해요`
+        : `${uniq.length}곡을 대기열에 추가했어요`,
+    );
+  };
+  const queueRemove = (id: string) => {
+    applyQueue(
+      queueRef.current.filter((x) => x !== id),
+      baseRef.current.filter((x) => x !== id),
+    );
+    plog("queue-remove", { id });
+  };
+  const queueReorder = (ids: string[]) => {
+    // `ids` is the visible (existing) queue; keep it as the new play order.
+    applyQueue(ids);
+    plog("queue-reorder", { q: ids.length });
+  };
+  /** Stop for the sleep timer. `loadNext` also loads the following song (paused) after "이 곡 끝나면". */
+  const stopForSleep = (loadNext = false) => {
+    if (!sleepRef.current) return;
+    const wasTrack = sleepRef.current.mode === "track";
+    setSleep(null);
+    const a = audio.current;
+    const wasPlaying = !!a && !a.paused;
+    plog("sleep-stop", { mode: wasTrack ? "track" : "time", id: current?.id });
+    if (a) {
+      a.pause();
+      a.volume = 1;
+    }
+    if (loadNext) {
+      const ids = queueRef.current.filter((id) =>
+        tracks.some((t) => t.id === id),
+      );
+      const i = ids.indexOf(current?.id || "") + 1;
+      const nid =
+        i < ids.length ? ids[i] : repeat === "all" ? ids[0] : undefined;
+      const t = tracks.find((x) => x.id === nid);
+      if (t && t.id !== current?.id) {
+        playOnLoad.current = false;
+        void playTrack(t);
+      } else if (a)
+        a.currentTime = enforceRef.current.enforce
+          ? enforceRef.current.start
+          : 0;
+    }
+    if (wasPlaying || loadNext) setNotice("수면 타이머로 멈췄어요");
   };
   const next = useCallback(
     (delta = 1, ended = false) => {
-      const ids = queue.filter((id) => tracks.some((t) => t.id === id));
+      const ids = queueRef.current.filter((id) =>
+        tracks.some((t) => t.id === id),
+      );
       if (!ids.length) {
         plog("next-skip", { why: "empty-queue", ended });
+        return;
+      }
+      if (ended && sleepRef.current?.mode === "track") {
+        stopForSleep(true);
         return;
       }
       if (ended && repeat === "one") {
@@ -550,17 +755,33 @@ export default function Home() {
           const r = trackRange(current);
           audio.current.currentTime =
             r.trimmed && !(trimFor && trimFor.id === current?.id) ? r.start : 0;
+          playAcc.current = {
+            id: current?.id || "",
+            secs: 0,
+            last: -1,
+            counted: false,
+          };
           void audio.current
             .play()
             .catch(() => setNotice("재생 버튼을 눌러 주세요."));
         }
         return;
       }
-      let i = ids.indexOf(current?.id || "") + delta;
-      if (shuffle && ids.length > 1) {
-        const options = ids.filter((id) => id !== current?.id);
-        i = ids.indexOf(options[Math.floor(Math.random() * options.length)]);
+      const a = audio.current;
+      const { enforce: on, start } = enforceRef.current;
+      const here = ids.indexOf(current?.id || "");
+      // 이전: more than 3s in -> back to the start of the song (or of its range) first.
+      if (delta < 0 && !ended && a && here >= 0) {
+        const heard = a.currentTime - (on ? start : 0);
+        if (heard > 3) {
+          a.currentTime = on ? start : 0;
+          setPosition(a.currentTime);
+          plog("prev-restart", { id: current?.id, heard: Math.round(heard) });
+          return;
+        }
       }
+      let i = here + delta;
+      let order = ids;
       if (i >= ids.length) {
         if (ended && repeat !== "all") {
           plog("next-skip", {
@@ -572,9 +793,23 @@ export default function Home() {
           return;
         }
         i = 0;
+        if (shuffleRef.current && ids.length > 1) {
+          // New round: reshuffle, but never start with the song that just played.
+          order = shuffled(ids);
+          if (order[0] === current?.id)
+            [order[0], order[1]] = [order[1], order[0]];
+          applyQueue(order);
+        }
       }
-      if (i < 0) i = ids.length - 1;
-      const t = tracks.find((t) => t.id === ids[i]);
+      if (i < 0) {
+        if (here >= 0 && repeat === "off") {
+          // First song, nothing before it: just restart it.
+          if (a) a.currentTime = on ? start : 0;
+          return;
+        }
+        i = ids.length - 1;
+      }
+      const t = tracks.find((t) => t.id === order[i]);
       plog("next", {
         delta,
         ended,
@@ -587,7 +822,8 @@ export default function Home() {
         void playTrack(t);
       }
     },
-    [queue, tracks, current, repeat, shuffle, playTrack, trimFor],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [tracks, current, repeat, playTrack, trimFor, applyQueue],
   );
   useEffect(() => {
     if (!("mediaSession" in navigator) || !current) return;
@@ -657,6 +893,18 @@ export default function Home() {
       setLoginBusy(false);
     }
   }
+  const rememberSearch = (text: string) => {
+    const list = [text, ...history.filter((h) => h !== text)].slice(
+      0,
+      SEARCH_HISTORY_MAX,
+    );
+    setHistory(list);
+    void setSetting("search-history", list);
+  };
+  const saveHistory = (list: string[]) => {
+    setHistory(list);
+    void setSetting("search-history", list);
+  };
   async function search(
     e?: React.FormEvent,
     sortBy = searchSort,
@@ -664,8 +912,10 @@ export default function Home() {
     text = query.trim(),
   ) {
     e?.preventDefault();
+    text = text.replace(/\s+/g, " ").trim();
     if (!text) return;
     const more = limit > 20;
+    if (!more) rememberSearch(text);
     searchAbort.current?.abort();
     const c = new AbortController();
     searchAbort.current = c;
@@ -1047,9 +1297,37 @@ export default function Home() {
       setNotice(errorText(e));
     }
   }
-  async function deleteSelected(ids: string[]) {
-    if (!confirm(`${ids.length}곡을 기기에서 삭제할까요?`)) return;
+  /** Really remove the songs hidden by deleteSelected (after the 되돌리기 window, or when the app is left). */
+  const commitDelete = useCallback(async () => {
+    clearTimeout(pendingTimer.current);
+    const ids = [...pendingDelete.current];
+    if (!ids.length) return;
     try {
+      await removeTracks(ids);
+      plog("delete-commit", { n: ids.length });
+    } catch (e) {
+      setNotice(errorText(e));
+    } finally {
+      ids.forEach((id) => pendingDelete.current.delete(id));
+      await refresh();
+    }
+  }, [refresh, setNotice]);
+  useEffect(() => {
+    const leave = () => {
+      if (document.visibilityState === "hidden") void commitDelete();
+    };
+    window.addEventListener("pagehide", leave);
+    document.addEventListener("visibilitychange", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      document.removeEventListener("visibilitychange", leave);
+    };
+  }, [commitDelete]);
+  async function deleteSelected(ids: string[]) {
+    try {
+      // A new delete confirms the previous waiting one at once.
+      await commitDelete();
+      const snapshot = { q: queueRef.current, base: baseRef.current };
       if (current && ids.includes(current.id)) {
         audio.current?.pause();
         if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
@@ -1057,12 +1335,56 @@ export default function Home() {
         setPosition(0);
         savedRef.current = { ...savedRef.current, id: undefined, position: 0 };
       }
-      await removeTracks(ids);
-      setQueue((q) => q.filter((id) => !ids.includes(id)));
+      // The Blob of a deleted record can be invalidated by iOS, so nothing is re-inserted
+      // on undo: the records stay in the DB, hidden, until the timer runs out.
+      ids.forEach((id) => pendingDelete.current.add(id));
+      applyQueue(
+        queueRef.current.filter((id) => !ids.includes(id)),
+        baseRef.current.filter((id) => !ids.includes(id)),
+      );
       setSelected([]);
       setSelectionMode(false);
       await refresh();
       persistPlayer();
+      plog("delete-pending", { n: ids.length });
+      clearTimeout(pendingTimer.current);
+      pendingTimer.current = setTimeout(() => void commitDelete(), 8000);
+      setNotice({
+        text: `${ids.length}곡을 삭제했어요`,
+        action: {
+          label: "되돌리기",
+          run: () => {
+            if (!ids.every((id) => pendingDelete.current.has(id)))
+              return setNotice("이미 삭제가 끝나 되돌릴 수 없어요.");
+            clearTimeout(pendingTimer.current);
+            ids.forEach((id) => pendingDelete.current.delete(id));
+            // Put the songs back at their old places in the queue (best effort).
+            const restore = (cur: string[], old: string[]) => {
+              const out = cur.filter((id) => !ids.includes(id));
+              old.forEach((id, i) => {
+                if (!ids.includes(id) || out.includes(id)) return;
+                let at = 0;
+                for (let k = i - 1; k >= 0; k--) {
+                  const p = out.indexOf(old[k]);
+                  if (p >= 0) {
+                    at = p + 1;
+                    break;
+                  }
+                }
+                out.splice(at, 0, id);
+              });
+              return out;
+            };
+            applyQueue(
+              restore(queueRef.current, snapshot.q),
+              restore(baseRef.current, snapshot.base),
+            );
+            plog("delete-undo", { n: ids.length });
+            void refresh().then(persistPlayer);
+            setNotice(`${ids.length}곡을 되돌렸어요`);
+          },
+        },
+      });
     } catch (e) {
       setNotice(errorText(e));
     }
@@ -1139,8 +1461,42 @@ export default function Home() {
         ? a.title.localeCompare(b.title, "ko")
         : sort === "old"
           ? a.added - b.added
-          : b.added - a.added,
+          : sort === "artist"
+            ? a.artist.localeCompare(b.artist, "ko") ||
+              a.title.localeCompare(b.title, "ko")
+            : sort === "most"
+              ? (plays[b.id]?.count || 0) - (plays[a.id]?.count || 0) ||
+                b.added - a.added
+              : sort === "recent"
+                ? (plays[b.id]?.last || 0) - (plays[a.id]?.last || 0) ||
+                  b.added - a.added
+                : b.added - a.added,
   );
+  // Dragging only makes sense for the saved playlist order (no filter, no selection).
+  const reorderable = !!active && !filter && !selectionMode;
+  const listReorder = useReorder(
+    "list",
+    reorderable ? visible.map((t) => t.id) : [],
+    (ids) => {
+      if (!active) return;
+      const shown = new Set(ids);
+      let k = 0;
+      // Songs that are in the playlist but not on this device keep their slots.
+      const order = active.tracks.map((id) => (shown.has(id) ? ids[k++] : id));
+      setLists((all) =>
+        all.map((l) => (l.id === active.id ? { ...l, tracks: order } : l)),
+      );
+      void db.playlists.update(active.id, { tracks: order }).then(refresh);
+    },
+  );
+  const upcoming = (() => {
+    const ids = queue.filter((id) => tracks.some((t) => t.id === id));
+    return ids.slice(ids.indexOf(current?.id || "") + 1);
+  })();
+  const queueReorderHook = useReorder("queue", upcoming, (ids) => {
+    const ex = queue.filter((id) => tracks.some((t) => t.id === id));
+    queueReorder([...ex.slice(0, ex.indexOf(current?.id || "") + 1), ...ids]);
+  });
   const pending = jobs.filter((j) =>
     ["queued", "processing", "ready"].includes(j.status),
   ).length;
@@ -1152,7 +1508,9 @@ export default function Home() {
     const el = sheetRef.current;
     if (!el || e.touches.length !== 1) return;
     const target = e.target as HTMLElement;
-    if (target.closest("input, select, .seek, .full-controls, .skip-row"))
+    if (
+      target.closest("input, select, .seek, .full-controls, .skip-row, .grip")
+    )
       return;
     const y = e.touches[0].clientY;
     const top = el.getBoundingClientRect().top;
@@ -1224,9 +1582,20 @@ export default function Home() {
   const checkRange = () => {
     const a = audio.current;
     if (!a) return false;
+    // 수면 타이머 (time): the screen may be locked, so this also runs from onTimeUpdate.
+    const sl = sleepRef.current;
+    if (sl?.mode === "time" && Date.now() >= sl.endAt) {
+      stopForSleep();
+      return true;
+    }
+    // Last 10 seconds fade out where the platform lets us change the volume.
+    const gain =
+      sl?.mode === "time" && canFadeRef.current
+        ? Math.max(0, Math.min(1, (sl.endAt - Date.now()) / 10000))
+        : 1;
     const { enforce: on, start, end } = enforceRef.current;
     if (!on || end <= start) {
-      if (a.volume !== 1) a.volume = 1;
+      if (a.volume !== gain) a.volume = gain;
       return false;
     }
     const t = a.currentTime;
@@ -1244,8 +1613,8 @@ export default function Home() {
     } else if (canFadeRef.current) {
       const fadeIn = start > 0 ? (t - start) / 0.5 : 1;
       const fadeOut = (end - t) / 1;
-      a.volume = Math.max(0, Math.min(1, fadeIn, fadeOut));
-    }
+      a.volume = Math.max(0, Math.min(1, fadeIn, fadeOut)) * gain;
+    } else if (a.volume !== gain) a.volume = gain;
     return false;
   };
   useEffect(() => {
@@ -1262,6 +1631,66 @@ export default function Home() {
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
   }, [playing, current?.id, canFade]);
+  useEffect(() => {
+    if (sleep?.mode !== "time") return;
+    const endAt = sleep.endAt;
+    const check = () => {
+      setSleepTick((n) => n + 1);
+      if (Date.now() >= endAt) stopForSleep();
+    };
+    const t = setTimeout(check, Math.max(0, endAt - Date.now()));
+    const iv = setInterval(check, 10000);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      clearTimeout(t);
+      clearInterval(iv);
+      document.removeEventListener("visibilitychange", check);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sleep]);
+  const chooseSleep = (v: string) => {
+    if (v === "off") setSleep(null);
+    else if (v === "track") setSleep({ mode: "track" });
+    else {
+      const min = Number(v);
+      setSleep({ mode: "time", min, endAt: Date.now() + min * 60000 });
+    }
+    plog("sleep-set", { v });
+  };
+  const sleepLeft =
+    sleep?.mode === "time"
+      ? `${Math.max(1, Math.ceil((sleep.endAt - Date.now()) / 60000))}분 남음`
+      : sleep
+        ? "이 곡 끝나면"
+        : "";
+  /** Count one play once ~30s (or half the song) was really listened to; seek jumps do not count. */
+  const countPlay = (a: HTMLAudioElement) => {
+    const id = current?.id;
+    if (!id) return;
+    const acc = playAcc.current;
+    if (acc.id !== id) {
+      playAcc.current = { id, secs: 0, last: a.currentTime, counted: false };
+      return;
+    }
+    const dt = a.currentTime - acc.last;
+    acc.last = a.currentTime;
+    if (dt > 0 && dt <= 2) acc.secs += dt;
+    const { enforce: on, start, end } = enforceRef.current;
+    const len = on ? end - start : a.duration;
+    if (acc.counted || !Number.isFinite(len) || len <= 0) return;
+    if (acc.secs >= Math.min(30, len / 2)) {
+      acc.counted = true;
+      void (async () => {
+        try {
+          const prev = await db.plays.get(id);
+          const rec = { id, count: (prev?.count || 0) + 1, last: Date.now() };
+          await db.plays.put(rec);
+          setPlays((m) => ({ ...m, [id]: rec }));
+          plog("play-count", { id, count: rec.count });
+        } catch {}
+      })();
+    }
+  };
   const togglePlay = () => {
     if (playing) audio.current?.pause();
     else
@@ -1269,79 +1698,123 @@ export default function Home() {
         ?.play()
         .catch(() => setNotice("재생할 수 없는 오디오 형식입니다."));
   };
-  const trackRows = (items: Track[]) =>
-    items.map((t, i) => (
-      <div
-        className={"track-row " + (current?.id === t.id ? "is-current" : "")}
-        key={t.id}
-      >
-        {selectionMode ? (
-          <input
-            aria-label={`${t.title} 선택`}
-            type="checkbox"
-            checked={selected.includes(t.id)}
-            onChange={() =>
-              setSelected((s) =>
-                s.includes(t.id) ? s.filter((id) => id !== t.id) : [...s, t.id],
-              )
-            }
-          />
-        ) : (
-          <span className="row-no">
-            {current?.id === t.id && playing ? (
-              <span className="equalizer">▮▮▮</span>
-            ) : (
-              String(i + 1).padStart(2, "0")
-            )}
-          </span>
-        )}
-        <button
-          className="track-main"
-          onClick={() =>
-            selectionMode
-              ? setSelected((s) =>
+  const trackRows = (items: Track[], all: Track[] = items, offset = 0) =>
+    items.map((t, n) => {
+      const i = offset + n;
+      const row = reorderable
+        ? listReorder.rowProps(
+            t.id,
+            "track-row " + (current?.id === t.id ? "is-current" : ""),
+          )
+        : {
+            className:
+              "track-row " + (current?.id === t.id ? "is-current" : ""),
+          };
+      return (
+        <div {...row} key={t.id}>
+          {selectionMode ? (
+            <input
+              aria-label={`${t.title} 선택`}
+              type="checkbox"
+              checked={selected.includes(t.id)}
+              onChange={() =>
+                setSelected((s) =>
                   s.includes(t.id)
                     ? s.filter((id) => id !== t.id)
                     : [...s, t.id],
                 )
-              : startTrack(
-                  t,
-                  items.map((t) => t.id),
-                )
-          }
-        >
-          <Cover track={t} />
-          <span>
-            <b>{t.title}</b>
-            <small>
-              {t.trim && <span className="codec-badge">구간</span>}
-              {t.codec === "aac" && (
-                <span
-                  className="codec-badge"
-                  title="YouTube AAC 음원을 변환 없이 저장"
-                >
-                  AAC 원본
-                </span>
+              }
+            />
+          ) : (
+            <span className="row-no">
+              {current?.id === t.id && playing ? (
+                <span className="equalizer">▮▮▮</span>
+              ) : (
+                String(i + 1).padStart(2, "0")
               )}
-              {t.artist}
-            </small>
+            </span>
+          )}
+          <button
+            className="track-main"
+            onClick={() =>
+              selectionMode
+                ? setSelected((s) =>
+                    s.includes(t.id)
+                      ? s.filter((id) => id !== t.id)
+                      : [...s, t.id],
+                  )
+                : startTrack(
+                    t,
+                    all.map((t) => t.id),
+                  )
+            }
+          >
+            <Cover track={t} />
+            <span>
+              <b>{t.title}</b>
+              <small>
+                {t.trim && <span className="codec-badge">구간</span>}
+                {t.codec === "aac" && (
+                  <span
+                    className="codec-badge"
+                    title="YouTube AAC 음원을 변환 없이 저장"
+                  >
+                    AAC 원본
+                  </span>
+                )}
+                {t.artist}
+              </small>
+            </span>
+          </button>
+          <span className="track-duration">
+            {fmt(t.trim ? trackRange(t).length : t.duration)}
           </span>
-        </button>
-        <span className="track-duration">
-          {fmt(t.trim ? trackRange(t).length : t.duration)}
-        </span>
-        <button
-          className="icon subtle"
-          aria-label={`${t.title} 수정`}
-          onClick={() => setEdit({ ...t })}
-        >
-          <MoreHorizontal size={20} />
-        </button>
-      </div>
-    ));
+          <button
+            className="icon subtle"
+            aria-label={`${t.title} 수정`}
+            onClick={() => setEdit({ ...t })}
+          >
+            <MoreHorizontal size={20} />
+          </button>
+          {reorderable && (
+            <button
+              {...listReorder.gripProps(t.id)}
+              aria-label={`${t.title} 순서 바꾸기`}
+            >
+              <GripVertical size={20} />
+            </button>
+          )}
+        </div>
+      );
+    });
+  // 아티스트순: one block per artist, each with a header (name, count, play that artist).
+  const artistGroups = (() => {
+    const groups: { artist: string; items: Track[]; offset: number }[] = [];
+    let offset = 0;
+    for (const t of visible) {
+      const g = groups[groups.length - 1];
+      if (g && g.artist === t.artist) g.items.push(t);
+      else groups.push({ artist: t.artist, items: [t], offset });
+      offset++;
+    }
+    return groups;
+  })();
   const toast = notice ? (
     <div role="status" className="toast" onClick={() => setNotice("")}>
-      {notice}
+      <span>{notice.text}</span>
+      {notice.action && (
+        <button
+          className="toast-action"
+          onClick={(e) => {
+            e.stopPropagation();
+            const run = notice.action?.run;
+            setNotice("");
+            run?.();
+          }}
+        >
+          {notice.action.label}
+        </button>
+      )}
       <X size={16} />
     </div>
   ) : null;
@@ -1554,18 +2027,27 @@ export default function Home() {
                     좋아하는 소리 한 곡.
                   </h2>
                   <p>네트워크가 없어도, 음악은 계속돼요.</p>
-                  <button
-                    className="banner-play"
-                    disabled={!visible.length}
-                    onClick={() =>
-                      startTrack(
-                        visible[0],
-                        visible.map((t) => t.id),
-                      )
-                    }
-                  >
-                    <Play size={14} fill="currentColor" /> 전체 재생
-                  </button>
+                  <div className="banner-actions">
+                    <button
+                      className="banner-play"
+                      disabled={!visible.length}
+                      onClick={() =>
+                        startTrack(
+                          visible[0],
+                          visible.map((t) => t.id),
+                        )
+                      }
+                    >
+                      <Play size={14} fill="currentColor" /> 전체 재생
+                    </button>
+                    <button
+                      className="banner-play alt"
+                      disabled={!visible.length}
+                      onClick={() => startShuffled(visible.map((t) => t.id))}
+                    >
+                      <Shuffle size={14} /> 셔플 재생
+                    </button>
+                  </div>
                 </div>
                 <div className="banner-photos" aria-hidden="true">
                   {(visible.length ? visible.slice(0, 3) : [undefined]).map(
@@ -1598,11 +2080,14 @@ export default function Home() {
                       <select
                         aria-label="정렬"
                         value={sort}
-                        onChange={(e) => setSort(e.target.value)}
+                        onChange={(e) => changeSort(e.target.value)}
                       >
                         <option value="new">최근 추가순</option>
                         <option value="old">오래된순</option>
                         <option value="title">제목순</option>
+                        <option value="artist">아티스트순</option>
+                        <option value="most">많이 들은 순</option>
+                        <option value="recent">최근 들은 순</option>
                       </select>
                     </span>
                   )}
@@ -1633,6 +2118,28 @@ export default function Home() {
                     전체 선택
                   </button>
                   <span>{selected.length}곡 선택</span>
+                  <button
+                    className="text-button"
+                    disabled={!selected.length}
+                    onClick={() => {
+                      queueInsert(selected, "next");
+                      setSelected([]);
+                      setSelectionMode(false);
+                    }}
+                  >
+                    다음에 재생
+                  </button>
+                  <button
+                    className="text-button"
+                    disabled={!selected.length}
+                    onClick={() => {
+                      queueInsert(selected, "end");
+                      setSelected([]);
+                      setSelectionMode(false);
+                    }}
+                  >
+                    대기열에 추가
+                  </button>
                   <button
                     className="text-button"
                     disabled={!selected.length}
@@ -1668,13 +2175,38 @@ export default function Home() {
               )}
               {visible.length ? (
                 <div className="track-table">
-                  <div className="table-head">
+                  <div
+                    className={"table-head" + (reorderable ? " has-grip" : "")}
+                  >
                     <span>#</span>
                     <span>제목 / 아티스트</span>
                     <span>재생 시간</span>
                     <span />
+                    {reorderable && <span />}
                   </div>
-                  {trackRows(visible)}
+                  {!active && sort === "artist"
+                    ? artistGroups.map((g) => (
+                        <div className="artist-group" key={g.artist + g.offset}>
+                          <div className="artist-head">
+                            <b>{g.artist}</b>
+                            <span>{g.items.length}곡</span>
+                            <button
+                              className="icon"
+                              aria-label={`${g.artist} 재생`}
+                              onClick={() =>
+                                startTrack(
+                                  g.items[0],
+                                  g.items.map((t) => t.id),
+                                )
+                              }
+                            >
+                              <Play size={18} fill="currentColor" />
+                            </button>
+                          </div>
+                          {trackRows(g.items, visible, g.offset)}
+                        </div>
+                      ))
+                    : trackRows(visible)}
                 </div>
               ) : (
                 <div className="empty-state">
@@ -1781,6 +2313,44 @@ export default function Home() {
                   </button>
                 ))}
               </div>
+              {!query.trim() && !searching && history.length > 0 && (
+                <section className="recent-searches" aria-label="최근 검색">
+                  <div className="recent-head">
+                    <h3>최근 검색</h3>
+                    <button
+                      className="text-button"
+                      onClick={() => saveHistory([])}
+                    >
+                      모두 지우기
+                    </button>
+                  </div>
+                  <ul className="recent-chips">
+                    {history.map((h) => (
+                      <li className="recent-chip" key={h}>
+                        <button
+                          className="recent-chip-main"
+                          disabled={offline}
+                          onClick={() => {
+                            setQuery(h);
+                            void search(undefined, searchSort, 20, h);
+                          }}
+                        >
+                          {h}
+                        </button>
+                        <button
+                          className="icon"
+                          aria-label={`${h} 기록 삭제`}
+                          onClick={() =>
+                            saveHistory(history.filter((x) => x !== h))
+                          }
+                        >
+                          <X size={16} />
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
               <p
                 className={
                   "agent-status " + (agentOnline ? "online" : "offline")
@@ -1933,66 +2503,57 @@ export default function Home() {
                 </button>
               </div>
               <div className="playlist-grid">
-                {lists.map((l, i) => (
-                  <article className="playlist-card" key={l.id}>
-                    <button
-                      className={"playlist-art color-" + (i % 4)}
-                      onClick={() => {
-                        setActiveList(l.id);
-                        setTab("library");
-                        setFilter("");
-                      }}
-                    >
-                      <ListMusic size={44} />
-                      <span>{l.tracks.length} TRACKS</span>
-                    </button>
-                    <button
-                      className="playlist-title"
-                      onClick={() => {
-                        setActiveList(l.id);
-                        setTab("library");
-                        setFilter("");
-                      }}
-                    >
-                      {l.name}
-                    </button>
-                    <div>
-                      <span>{l.tracks.length}곡</span>
-                      <button
-                        className="icon"
-                        aria-label={`${l.name} 이름 변경`}
-                        onClick={async () => {
-                          const name = prompt("새 재생목록 이름", l.name);
-                          if (name?.trim()) {
-                            await db.playlists.update(l.id, {
-                              name: name.trim(),
-                            });
-                            await refresh();
-                          }
-                        }}
-                      >
-                        <MoreHorizontal size={18} />
+                {lists.map((l, i) => {
+                  const playable = l.tracks.filter((id) =>
+                    tracks.some((t) => t.id === id),
+                  );
+                  const open = () => {
+                    setActiveList(l.id);
+                    setTab("library");
+                    setFilter("");
+                  };
+                  return (
+                    <article className="playlist-card" key={l.id}>
+                      <div className="playlist-cover">
+                        <button
+                          className={"playlist-art color-" + (i % 4)}
+                          onClick={open}
+                        >
+                          <ListMusic size={44} />
+                          <span>{l.tracks.length} TRACKS</span>
+                        </button>
+                        <button
+                          className="playlist-play"
+                          aria-label={`${l.name} 재생`}
+                          disabled={!playable.length}
+                          onClick={() => {
+                            const first = tracks.find(
+                              (t) => t.id === playable[0],
+                            );
+                            if (first) startTrack(first, playable);
+                          }}
+                        >
+                          <Play size={20} fill="currentColor" />
+                        </button>
+                      </div>
+                      <button className="playlist-title" onClick={open}>
+                        {l.name}
                       </button>
-                      <button
-                        className="icon"
-                        aria-label={`${l.name} 삭제`}
-                        onClick={async () => {
-                          if (
-                            confirm(
-                              "재생목록을 삭제할까요? 음악 파일은 유지됩니다.",
-                            )
-                          ) {
-                            await db.playlists.delete(l.id);
-                            if (activeList === l.id) setActiveList(undefined);
-                            await refresh();
+                      <div>
+                        <span>{l.tracks.length}곡</span>
+                        <button
+                          className="icon"
+                          aria-label={`${l.name} 메뉴`}
+                          onClick={() =>
+                            setListEdit({ id: l.id, name: l.name })
                           }
-                        }}
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    </div>
-                  </article>
-                ))}
+                        >
+                          <MoreHorizontal size={18} />
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })}
                 <button
                   className="playlist-create"
                   onClick={() => setListDialog(true)}
@@ -2001,28 +2562,6 @@ export default function Home() {
                   <span>새 재생목록 만들기</span>
                 </button>
               </div>
-              {active && (
-                <div>
-                  {active.tracks.map((id, i) => (
-                    <div className="order-row" key={id}>
-                      {tracks.find((t) => t.id === id)?.title}
-                      <button
-                        onClick={async () => {
-                          if (!i) return;
-                          const order = [...active.tracks];
-                          [order[i - 1], order[i]] = [order[i], order[i - 1]];
-                          await db.playlists.update(active.id, {
-                            tracks: order,
-                          });
-                          await refresh();
-                        }}
-                      >
-                        위로
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
             </>
           )}
           {tab === "settings" && (
@@ -2463,6 +3002,7 @@ export default function Home() {
           if (!a) return;
           if (a.readyState < 1 || a.error) return;
           checkRange();
+          countPlay(a);
           lastGood.current = a.currentTime;
           setPosition(a.currentTime);
           savedRef.current = { ...savedRef.current, position: a.currentTime };
@@ -2529,7 +3069,16 @@ export default function Home() {
             <Cover track={current} />
             <span>
               <b>{current.title}</b>
-              <small>{current.artist}</small>
+              <small>
+                {sleep && (
+                  <span className="codec-badge">
+                    {sleep.mode === "time"
+                      ? `잠자기 ${sleepLeft.replace(" 남음", "")}`
+                      : "잠자기 곡 끝"}
+                  </span>
+                )}
+                {current.artist}
+              </small>
             </span>
           </button>
           <div className="player-center">
@@ -2538,7 +3087,7 @@ export default function Home() {
                 className={"icon optional " + (shuffle ? "active" : "")}
                 aria-label="셔플"
                 aria-pressed={shuffle}
-                onClick={() => setShuffle(!shuffle)}
+                onClick={toggleShuffle}
               >
                 <Shuffle size={22} />
                 {shuffle && <span className="stamp">ON</span>}
@@ -2727,7 +3276,7 @@ export default function Home() {
                 className={"icon " + (shuffle ? "active" : "")}
                 aria-label="셔플 전환"
                 aria-pressed={shuffle}
-                onClick={() => setShuffle(!shuffle)}
+                onClick={toggleShuffle}
               >
                 <Shuffle size={26} />
                 {shuffle && <span className="stamp">ON</span>}
@@ -2795,6 +3344,31 @@ export default function Home() {
                 </select>
               </span>
             </div>
+            <div className="speed-control sleep-control">
+              <span>
+                수면 타이머
+                {sleep && <small className="sleep-left">{sleepLeft}</small>}
+              </span>
+              <span className="select-wrap">
+                <select
+                  aria-label="수면 타이머"
+                  value={
+                    !sleep
+                      ? "off"
+                      : sleep.mode === "track"
+                        ? "track"
+                        : String(sleep.min)
+                  }
+                  onChange={(e) => chooseSleep(e.target.value)}
+                >
+                  {SLEEP_OPTIONS.map(([v, label]) => (
+                    <option value={v} key={v}>
+                      {label}
+                    </option>
+                  ))}
+                </select>
+              </span>
+            </div>
             <button
               className="secondary wide"
               onClick={() => setAddToList([current.id])}
@@ -2803,20 +3377,43 @@ export default function Home() {
               재생목록에 추가
             </button>
             <div className="up-next">
-              <h3>다음 재생</h3>
-              {queue
+              <h3>
+                다음 재생 <span>{upcoming.length}곡</span>
+              </h3>
+              <p className="up-now">
+                <small>지금 재생 중</small>
+                <b>{current.title}</b>
+              </p>
+              {upcoming
                 .map((id) => tracks.find((t) => t.id === id))
                 .filter((t): t is Track => !!t)
                 .map((t) => (
-                  <button
-                    className={t.id === current.id ? "active" : ""}
+                  <div
+                    {...queueReorderHook.rowProps(t.id, "up-row")}
                     key={t.id}
-                    onClick={() => startTrack(t)}
                   >
-                    {t.title}
-                    <small>{t.artist}</small>
-                  </button>
+                    <button className="up-main" onClick={() => startTrack(t)}>
+                      <b>{t.title}</b>
+                      <small>{t.artist}</small>
+                    </button>
+                    <button
+                      className="icon subtle"
+                      aria-label={`${t.title} 대기열에서 빼기`}
+                      onClick={() => queueRemove(t.id)}
+                    >
+                      <X size={18} />
+                    </button>
+                    <button
+                      {...queueReorderHook.gripProps(t.id)}
+                      aria-label={`${t.title} 순서 바꾸기`}
+                    >
+                      <GripVertical size={20} />
+                    </button>
+                  </div>
                 ))}
+              {!upcoming.length && (
+                <p className="up-empty">뒤에 이어질 곡이 없어요.</p>
+              )}
             </div>
           </section>
         </div>
@@ -2889,6 +3486,28 @@ export default function Home() {
                 ? ` · ${fmt(edit.trim.start)}–${fmt(edit.trim.end)}`
                 : ""}
             </button>
+            <div className="queue-actions">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  queueInsert([edit.id], "next");
+                  setEdit(undefined);
+                }}
+              >
+                다음에 재생
+              </button>
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  queueInsert([edit.id], "end");
+                  setEdit(undefined);
+                }}
+              >
+                대기열 끝에 추가
+              </button>
+            </div>
             <div className="dialog-actions">
               <button
                 className="text-button danger"
@@ -2903,42 +3522,95 @@ export default function Home() {
               </button>
               <button className="primary">저장</button>
             </div>
-            {active && (
-              <div className="order-buttons">
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={async () => {
-                    const order = [...active.tracks],
-                      i = order.indexOf(edit.id);
-                    if (i > 0) {
-                      [order[i - 1], order[i]] = [order[i], order[i - 1]];
-                      await db.playlists.update(active.id, { tracks: order });
-                      await refresh();
-                    }
-                  }}
-                >
-                  <ChevronUp size={15} />
-                  목록 위로
-                </button>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={async () => {
-                    const order = [...active.tracks],
-                      i = order.indexOf(edit.id);
-                    if (i >= 0 && i < order.length - 1) {
-                      [order[i + 1], order[i]] = [order[i], order[i + 1]];
-                      await db.playlists.update(active.id, { tracks: order });
-                      await refresh();
-                    }
-                  }}
-                >
-                  <ChevronDown size={15} />
-                  목록 아래로
-                </button>
-              </div>
-            )}
+          </form>
+        </div>
+      )}
+      {listEdit && (
+        <div className="modal-backdrop">
+          <form
+            className="dialog with-tape"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const name = listEdit.name.trim();
+              if (!name) return;
+              try {
+                await db.playlists.update(listEdit.id, { name });
+                setListEdit(null);
+                await refresh();
+              } catch (err) {
+                setNotice(errorText(err));
+              }
+            }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="재생목록 편집"
+          >
+            <div className="modal-heading">
+              <h2>재생목록 편집</h2>
+              <button
+                className="icon"
+                type="button"
+                aria-label="닫기"
+                onClick={() => setListEdit(null)}
+              >
+                <X />
+              </button>
+            </div>
+            <label>
+              재생목록 이름
+              <input
+                required
+                maxLength={100}
+                value={listEdit.name}
+                onChange={(e) =>
+                  setListEdit({ ...listEdit, name: e.target.value })
+                }
+              />
+            </label>
+            <button className="primary wide">저장</button>
+            <div className="dialog-actions">
+              <button
+                type="button"
+                className="secondary"
+                onClick={() => {
+                  const l = lists.find((x) => x.id === listEdit.id);
+                  setListEdit(null);
+                  if (l) startShuffled(l.tracks);
+                }}
+              >
+                <Shuffle size={16} /> 셔플 재생
+              </button>
+              <button
+                type="button"
+                className="text-button danger"
+                onClick={async () => {
+                  const snapshot = await db.playlists.get(listEdit.id);
+                  setListEdit(null);
+                  if (!snapshot) return;
+                  try {
+                    await db.playlists.delete(snapshot.id);
+                    if (activeList === snapshot.id) setActiveList(undefined);
+                    await refresh();
+                    plog("playlist-delete", { n: snapshot.tracks.length });
+                    setNotice({
+                      text: `‘${snapshot.name}’ 재생목록을 삭제했어요`,
+                      action: {
+                        label: "되돌리기",
+                        run: () =>
+                          void db.playlists
+                            .put(snapshot)
+                            .then(refresh)
+                            .catch((err) => setNotice(errorText(err))),
+                      },
+                    });
+                  } catch (err) {
+                    setNotice(errorText(err));
+                  }
+                }}
+              >
+                <Trash2 size={16} /> 재생목록 삭제
+              </button>
+            </div>
           </form>
         </div>
       )}
@@ -3178,9 +3850,11 @@ export default function Home() {
             } else {
               seekRef.current = sec;
               playOnLoad.current = true;
-              setQueue((q) =>
-                q.includes(trimFor.id) ? q : [trimFor.id, ...q],
-              );
+              if (!queueRef.current.includes(trimFor.id))
+                applyQueue(
+                  [trimFor.id, ...queueRef.current],
+                  [trimFor.id, ...baseRef.current],
+                );
               setPosition(sec);
               setCurrent(trimFor);
             }

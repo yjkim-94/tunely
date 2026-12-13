@@ -9,6 +9,7 @@ import os, re, shutil, socket, subprocess, sys, tempfile, time, unicodedata
 from pathlib import Path
 import requests, yt_dlp
 from dotenv import load_dotenv
+from loudness import COPY_GAIN_DB, MAX_MEASURE_SECONDS, TARGET_LUFS, TP_CEILING, compute_gain, parse_loudnorm
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -21,6 +22,7 @@ SERVER = os.getenv('TUNELY_URL', '').rstrip('/')
 TOKEN = os.getenv('AGENT_TOKEN', '')
 NAME = os.getenv('AGENT_NAME') or socket.gethostname()
 POLL = 5
+NORMALIZE = os.getenv('NORMALIZE_LOUDNESS', '1').strip().lower() not in ('0', 'false', 'off', 'no')
 # YouTube changes often and yt-dlp follows quickly, so check while running too.
 UPDATE_EVERY = 6 * 3600     # idle check for new yt-dlp / agent code
 FORCED_UPDATE_GAP = 3600    # at most one extra check per hour after a download failure
@@ -163,6 +165,20 @@ def loudness_outline(audio, duration, report, n=600):
     return [round(v / top * 100) for v in levels[:1000]]
 
 
+def measure_gain(source, duration):
+    """Gain (dB) that brings the source to -14 LUFS, or None (disabled, too long, or measuring failed)."""
+    if not NORMALIZE or not duration or duration > MAX_MEASURE_SECONDS:
+        return None
+    try:
+        r = subprocess.run([ffmpeg(), '-nostdin', '-hide_banner', '-nostats', '-i', str(source), '-vn', '-af',
+                            f'loudnorm=I={TARGET_LUFS:g}:TP={TP_CEILING:g}:LRA=11:print_format=json',
+                            '-f', 'null', '-'], capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=900)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    measured = parse_loudnorm(r.stderr) if r.returncode == 0 else None
+    return compute_gain(*measured) if measured else None
+
+
 def clean_tmp():
     """Remove leftovers from a previous run that was killed mid-download."""
     TMP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -226,15 +242,26 @@ def process(job, folder):
         source = Path(y.prepare_filename(info))
 
     copy = (info.get('acodec') or '').startswith(('mp4a', 'aac'))
-    stage = 'M4A 정리' if copy else 'M4A 변환'
-    report(stage, 0, True, '원본이 AAC라 재인코딩 없이 복사' if copy else '')
+    report('음량 측정', None, True)
+    gain = measure_gain(source, info.get('duration') or job.get('duration') or 0)
+    apply_gain = gain is not None and abs(gain) >= (COPY_GAIN_DB if copy else 0.1)
+    reencode = not copy or apply_gain
+    stage = 'M4A 변환' if reencode else 'M4A 정리'
+    if apply_gain:
+        note = f'음량 {gain:+.1f}dB 보정(-14 LUFS)' + (' · AAC 재인코딩' if copy else '')
+    elif gain is None:
+        note = '음량 보정 없음' + ('' if NORMALIZE else '(꺼짐)')
+    else:
+        note = f'음량 차이 {gain:+.1f}dB(보정 생략)'
+    report(stage, 0, True, note if reencode else f'원본이 AAC라 재인코딩 없이 복사 · {note}')
     audio = folder / 'audio.m4a'
-    codec = ['-c:a', 'copy'] if copy else ['-c:a', 'aac', '-q:a', '1']
+    codec = ['-c:a', 'aac', '-q:a', '1'] if not copy else ['-c:a', 'aac', '-b:a', '192k'] if apply_gain else ['-c:a', 'copy']
+    gain_filter = ['-af', f'volume={gain:g}dB'] if apply_gain else []
     total_us = (info.get('duration') or job.get('duration') or 0) * 1_000_000
     started = time.monotonic()
     # -progress pipe:1 prints key=value lines; out_time_us is how far FFmpeg has written.
     proc = subprocess.Popen([ffmpeg(), '-nostdin', '-hide_banner', '-loglevel', 'error', '-nostats',
-                             '-progress', 'pipe:1', '-y', '-i', str(source), '-vn', *codec,
+                             '-progress', 'pipe:1', '-y', '-i', str(source), '-vn', *gain_filter, *codec,
                              '-movflags', '+faststart', str(audio)],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
     for raw in proc.stdout:
@@ -279,8 +306,9 @@ def process(job, folder):
                                   'artist': info.get('channel') or info.get('uploader') or job['artist'] or '알 수 없음',
                                   'duration': int(info.get('duration') or job['duration'] or 0),
                                   'peaks': peaks,
-                                  # 'aac' = YouTube's AAC stream copied as is; otherwise the codec we converted from.
-                                  'source_codec': 'aac' if copy else (info.get('acodec') or 'unknown').split('.')[0][:20]})
+                                  # 'aac' = YouTube's AAC stream copied as is; 'aac+vol' = AAC re-encoded with gain
+                                  # (no 'AAC 원본' badge); otherwise the codec we converted from.
+                                  'source_codec': ('aac+vol' if apply_gain else 'aac') if copy else (info.get('acodec') or 'unknown').split('.')[0][:20]})
     return size, parts
 
 
