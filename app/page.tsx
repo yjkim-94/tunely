@@ -568,6 +568,7 @@ export default function Home() {
         if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
         blobUrl.current = URL.createObjectURL(blob);
         a.src = blobUrl.current;
+        srcFor.current = current.id;
         a.playbackRate = savedRef.current.speed;
       })
       .catch((e) => {
@@ -602,6 +603,7 @@ export default function Home() {
       seekRef.current = at;
       playOnLoad.current = wasPlaying;
       a.src = blobUrl.current;
+      srcFor.current = id;
       a.playbackRate = savedRef.current.speed;
       if (old) URL.revokeObjectURL(old);
       setCurrent(fresh);
@@ -612,6 +614,7 @@ export default function Home() {
   const playTrack = useCallback(
     async (t: Track) => {
       if (current?.id === t.id) {
+        playOnLoad.current = false; // no loadedmetadata will follow
         try {
           await audio.current?.play();
         } catch {
@@ -628,15 +631,20 @@ export default function Home() {
   const playOnLoad = useRef(false);
   const loadedId = useRef<string>(undefined);
   const pendingDuration = useRef<{ id: string; dur: number } | null>(null);
-  useEffect(() => {
+  const srcFor = useRef<string>(undefined);
+  const flushDuration = useCallback(() => {
     const p = pendingDuration.current;
-    if (!p || p.id === current?.id) return;
+    if (!p) return;
     pendingDuration.current = null;
     void db.tracks
       .update(p.id, { duration: p.dur })
       .then(refresh)
       .catch(() => {});
-  }, [current?.id, refresh]);
+  }, [refresh]);
+  // Only when nothing is loaded; otherwise onLoadedMetadata flushes after another song loaded.
+  useEffect(() => {
+    if (!current) flushDuration();
+  }, [current, flushDuration]);
   /** Play `t` now. With `ids` the list becomes the queue (shuffled after `t` when shuffle is on). */
   const startTrack = (t: Track, ids?: string[]) => {
     playOnLoad.current = true;
@@ -1391,7 +1399,11 @@ export default function Home() {
       setSelected([]);
       setSelectionMode(false);
       void refresh();
-      persistPlayer();
+      void setSetting("player", {
+        ...savedRef.current,
+        queue: queueRef.current,
+        base: baseRef.current,
+      });
       plog("delete-pending", { n: ids.length });
       clearTimeout(pendingTimer.current);
       pendingTimer.current = setTimeout(() => void commitDelete(), 8000);
@@ -3031,6 +3043,8 @@ export default function Home() {
           advanced.current = false;
           setDuration(Number.isFinite(a.duration) ? a.duration : 0);
           loadedId.current = current?.id;
+          // The element now holds a different song, so the old record can be written safely.
+          if (pendingDuration.current?.id !== current?.id) flushDuration();
           // Updating the playing record makes iOS rewrite its Blob: write the length later,
           // once another song is loaded.
           if (current && !current.duration && Number.isFinite(a.duration))
@@ -3112,6 +3126,8 @@ export default function Home() {
             retried: audioRetried.current,
           });
           if (!current) return;
+          // The source is being swapped for another song: not an error of this one.
+          if (srcFor.current !== current.id) return;
           // A stale Blob URL (see reloadAudio) looks like a format error: retry once from the DB.
           if (!audioRetried.current) {
             audioRetried.current = true;
