@@ -611,9 +611,14 @@ export default function Home() {
     [current?.id],
   );
   const persistPlayer = () => void setSetting("player", savedRef.current);
+  // srcFor: song whose source was last put on the element; loadedId: song whose metadata loaded.
+  const srcFor = useRef<string>(undefined);
+  const loadedId = useRef<string>(undefined);
   const playTrack = useCallback(
     async (t: Track) => {
       if (current?.id === t.id) {
+        // Still loading (or swapping): let the pending load start it, do not touch the element.
+        if (srcFor.current !== t.id || loadedId.current !== t.id) return;
         playOnLoad.current = false; // no loadedmetadata will follow
         try {
           await audio.current?.play();
@@ -629,9 +634,7 @@ export default function Home() {
     [current?.id, auth, ready, setNotice],
   );
   const playOnLoad = useRef(false);
-  const loadedId = useRef<string>(undefined);
   const pendingDuration = useRef<{ id: string; dur: number } | null>(null);
-  const srcFor = useRef<string>(undefined);
   const flushDuration = useCallback(() => {
     const p = pendingDuration.current;
     if (!p) return;
@@ -3042,12 +3045,18 @@ export default function Home() {
           if (!a) return;
           advanced.current = false;
           setDuration(Number.isFinite(a.duration) ? a.duration : 0);
-          loadedId.current = current?.id;
+          const loaded = srcFor.current;
+          loadedId.current = loaded;
           // The element now holds a different song, so the old record can be written safely.
-          if (pendingDuration.current?.id !== current?.id) flushDuration();
+          if (pendingDuration.current?.id !== loaded) flushDuration();
           // Updating the playing record makes iOS rewrite its Blob: write the length later,
           // once another song is loaded.
-          if (current && !current.duration && Number.isFinite(a.duration))
+          if (
+            current &&
+            loaded === current.id &&
+            !current.duration &&
+            Number.isFinite(a.duration)
+          )
             pendingDuration.current = { id: current.id, dur: a.duration };
           if (seekRef.current !== null) {
             a.currentTime = seekRef.current;
