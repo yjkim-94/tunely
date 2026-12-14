@@ -690,6 +690,7 @@ export default function Home() {
   const miscAbort = useRef<AbortController | undefined>(undefined);
   // While the logout request is in flight, new background requests start already aborted.
   const loggingOut = useRef(false);
+  const [loggingOutUi, setLoggingOutUi] = useState(false);
   const jobSignal = useCallback(
     (which: "poll" | "receive" | "misc" = "poll") => {
       const ref =
@@ -746,7 +747,7 @@ export default function Home() {
   const refreshSession = useCallback(async (): Promise<
     "ok" | "401" | "fail"
   > => {
-    if (renewing.current) return "fail";
+    if (renewing.current || loggingOut.current) return "fail";
     renewing.current = true;
     try {
       const res = await api("auth/session");
@@ -1310,7 +1311,7 @@ export default function Home() {
         return m;
       }
     } catch {}
-    if (!libraryLoaded.current) {
+    if (!libraryLoaded.current && !loggingOut.current) {
       try {
         const d: { tracks: LibTrack[] } = await (await api("library")).json();
         libraryLoaded.current = true;
@@ -3421,26 +3422,35 @@ export default function Home() {
                   </button>
                   <button
                     className="secondary"
+                    disabled={loggingOutUi}
                     onClick={async () => {
+                      if (loggingOut.current) return;
                       loggingOut.current = true;
-                      try {
-                        await api("auth/logout", {});
-                      } catch {
-                        loggingOut.current = false;
-                        setNotice(
-                          "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
-                        );
-                        return;
-                      }
-                      audio.current?.pause();
-                      abort.current?.abort();
-                      searchAbort.current?.abort();
+                      setLoggingOutUi(true);
                       jobsAbort.current?.abort();
                       receiveAbort.current?.abort();
                       miscAbort.current?.abort();
-                      await setSetting("session-expiry", 0);
-                      setAuth(false);
-                      loggingOut.current = false;
+                      try {
+                        try {
+                          await api("auth/logout", {});
+                        } catch {
+                          setNotice(
+                            "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
+                          );
+                          return;
+                        }
+                        audio.current?.pause();
+                        abort.current?.abort();
+                        searchAbort.current?.abort();
+                        jobsAbort.current?.abort();
+                        receiveAbort.current?.abort();
+                        miscAbort.current?.abort();
+                        setAuth(false);
+                        await setSetting("session-expiry", 0).catch(() => {});
+                      } finally {
+                        loggingOut.current = false;
+                        setLoggingOutUi(false);
+                      }
                     }}
                   >
                     <LogOut size={15} />
