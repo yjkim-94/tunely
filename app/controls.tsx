@@ -28,7 +28,7 @@ const LABELS = {
 } as const;
 
 // Icon sizes: [shuffle/repeat, skip, play]
-const SIZES = { mini: [22, 20, 20], full: [26, 28, 26] } as const;
+const SIZES = { mini: [22, 20, 20], full: [24, 28, 30] } as const;
 
 export function PlayerControls({
   size,
@@ -64,7 +64,7 @@ export function PlayerControls({
         onClick={onShuffle}
       >
         <Shuffle size={toggleSize} />
-        {shuffle && <span className="stamp">ON</span>}
+        {shuffle && <span className="toggle-dot" aria-hidden="true" />}
       </button>
       <button className="icon" aria-label={L.prev} onClick={onPrev}>
         <SkipBack size={skipSize} />
@@ -94,9 +94,7 @@ export function PlayerControls({
         ) : (
           <Repeat size={toggleSize} />
         )}
-        {repeat !== "off" && (
-          <span className="stamp">{repeat === "one" ? "1곡" : "ON"}</span>
-        )}
+        {repeat !== "off" && <span className="toggle-dot" aria-hidden="true" />}
       </button>
     </div>
   );
