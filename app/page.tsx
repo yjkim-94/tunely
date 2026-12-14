@@ -939,11 +939,16 @@ export default function Home() {
     if (trackSize(m) > MEM_MAX) return skip("too-big");
     const mine = { epoch, id };
     prefetching.current = mine;
+    // A read that never settles must not block later prefetches; its late result is dropped.
+    const release = setTimeout(() => {
+      if (prefetching.current === mine) prefetching.current = undefined;
+    }, 20000);
     const t0 = Date.now();
     try {
       const blob = await trackAudio(id);
       const copy = await toMemory(blob);
       if (!copy) return skip(blob.size > MEM_MAX ? "too-big" : "copy-failed");
+      if (prefetching.current !== mine) return skip("timeout");
       if (
         epoch !== pfEpoch.current ||
         loggingOut.current ||
@@ -955,6 +960,7 @@ export default function Home() {
     } catch {
       skip("error");
     } finally {
+      clearTimeout(release);
       if (prefetching.current === mine) prefetching.current = undefined;
     }
   };
@@ -1011,13 +1017,23 @@ export default function Home() {
     });
     const epoch = pfEpoch.current;
     const mem = curMem.current;
-    void (mem && mem.id === id
-      ? Promise.resolve({ blob: mem.blob, mem: true })
-      : loadPlayable(id)
-    )
+    armStall(); // re-arm now, so a hanging read still gets another retry/give-up
+    // Retry 1: the stored Blob as is. Retry 2: an in-memory copy, if it is made within 3 s.
+    const source = async () => {
+      if (mem && mem.id === id) return { blob: mem.blob, mem: true };
+      const blob = await trackAudio(id);
+      if (n < 2) return { blob, mem: false };
+      const copy = await Promise.race([
+        toMemory(blob),
+        new Promise<undefined>((r) => setTimeout(() => r(undefined), 3000)),
+      ]);
+      return { blob: copy ?? blob, mem: !!copy };
+    };
+    void source()
       .then(({ blob, mem: isMem }) => {
         // Song changed, user paused or it started meanwhile: leave it alone.
         if (epoch !== pfEpoch.current || !stallWatch.current) return;
+        plog("stall-swap", { id, n, mem: isMem });
         const old = blobUrl.current;
         blobUrl.current = URL.createObjectURL(blob);
         curMem.current = isMem ? { id, blob } : undefined;
@@ -1028,10 +1044,7 @@ export default function Home() {
         a.playbackRate = savedRef.current.speed;
         if (old) URL.revokeObjectURL(old);
       })
-      .catch(() => {
-        // Could not re-read: try again at the next watchdog tick.
-        if (stallWatch.current) armStall();
-      });
+      .catch(() => {}); // the watchdog was re-armed above
   };
   const armStall = () => {
     if (!stallWatch.current) return;
