@@ -606,7 +606,7 @@ async def adopt_device(body:Adopt,token=Depends(auth),dev=Depends(device)):
     except SupabaseError as e:
         if 'has_backup' in e.body: raise HTTPException(409,'이 기기에 이미 백업이 있어요.')
         if 'no_target' in e.body: raise HTTPException(404,'기기를 찾을 수 없어요.')
-        raise
+        raise HTTPException(502,'기기를 이어받지 못했어요. 잠시 후 다시 시도해 주세요. 백업은 바뀌지 않았어요.')
     return {'id':body.target,'name':name or ''}
 
 @app.delete('/api/devices/{id}')

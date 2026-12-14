@@ -96,6 +96,13 @@ begin
     raise exception 'no_target' using errcode = 'P0002';
   end if;
 
+  -- A song both devices are still waiting for: keep the target's request, drop this install's
+  -- duplicate (one active request per song per device, see jobs_active_video_device). Its
+  -- leftover upload folder is removed by the cleanup cron's orphan sweep.
+  delete from jobs c
+  where c.device_id = cur and c.status in ('queued', 'processing', 'ready')
+    and exists (select 1 from jobs t where t.device_id = target and t.video_id = c.video_id
+                and t.status in ('queued', 'processing', 'ready'));
   update jobs set device_id = target where device_id = cur;
   update push_subscriptions set device_id = target where device_id = cur;
   delete from devices where id = cur;

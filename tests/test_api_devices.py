@@ -254,7 +254,8 @@ class DeviceApiTests(unittest.TestCase):
    with patch('api.index.sb',fake):r=self.c.post('/api/devices/adopt',json={'target':O},headers=H)
    self.assertEqual(r.status_code,status,r.text);self.assertEqual(r.json()['detail'],detail)
   fake=Devices([{'id':O,'name':'x','last_seen':'t'}],rpc=SbError('boom'))
-  with patch('api.index.sb',fake):self.assertEqual(self.c.post('/api/devices/adopt',json={'target':O},headers=H).status_code,502)
+  with patch('api.index.sb',fake):r=self.c.post('/api/devices/adopt',json={'target':O},headers=H)
+  self.assertEqual(r.status_code,502);self.assertEqual(r.json()['detail'],'기기를 이어받지 못했어요. 잠시 후 다시 시도해 주세요. 백업은 바뀌지 않았어요.')
  def test_adopt_bad_target_never_reaches_rpc(self):
   fake=Devices()
   with patch('api.index.sb',fake):self.assertEqual(self.c.post('/api/devices/adopt',json={'target':'bad'},headers=H).status_code,400)
