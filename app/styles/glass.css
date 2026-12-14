@@ -103,7 +103,8 @@
     backdrop-filter: none;
   }
   .glass-light,
-  :root[data-theme="night"] .glass-light {
+  :root[data-theme="night"] .glass-light,
+  :root[data-theme="auto"] .glass-light {
     background: var(--surface);
   }
   .glass-tint,
