@@ -12,3 +12,4 @@ tmp/
 # YouTube cookies for the PC agent (COOKIES_FILE)
 cookies.txt
 *.cookies.txt
+out/

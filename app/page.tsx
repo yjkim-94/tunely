@@ -30,16 +30,7 @@ import {
   RotateCw,
   GripVertical,
 } from "./icons";
-import {
-  ACCENTS,
-  FONTS,
-  ICON_SETS,
-  THEMES,
-  applyLook,
-  getLook,
-  setLook,
-  useLook,
-} from "./look";
+import { THEMES, applyLook, getLook, setLook, useLook } from "./look";
 import {
   cleanOrphanParts,
   db,
@@ -92,8 +83,9 @@ import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
 import { SeekBar } from "./seekbar";
 import { PlayerControls } from "./controls";
-import { TrackRow } from "./trackrow";
+import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
+import { sampleTint, tintStyle, useTint } from "./tint";
 
 if (typeof window !== "undefined") installSyncHooks();
 type LibTrack = {
@@ -345,6 +337,7 @@ export default function Home() {
     [activeList, setActiveList] = useState<string>(),
     [filter, setFilter] = useState(""),
     [sort, setSortState] = useState("new"),
+    [libraryView, setLibraryViewState] = useState<"list" | "grid">("list"),
     [plays, setPlays] = useState<Record<string, PlayStat>>({}),
     [listEdit, setListEdit] = useState<{ id: string; name: string } | null>(
       null,
@@ -359,6 +352,7 @@ export default function Home() {
     [lastQuery, setLastQuery] = useState(""),
     [loadingMore, setLoadingMore] = useState(false),
     [picked, setPicked] = useState<string[]>([]),
+    [selectMode, setSelectMode] = useState(false),
     [jobs, setJobs] = useState<Job[]>([]),
     [agentOnline, setAgentOnline] = useState<boolean>(),
     [jobsOkAt, setJobsOkAt] = useState(0),
@@ -394,23 +388,6 @@ export default function Home() {
     applyLook(getLook());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  useEffect(() => {
-    // Font previews in 꾸미기: Google Fonts only sends the glyphs that are used.
-    if (tab !== "settings" || document.getElementById("font-previews")) return;
-    const link = document.createElement("link");
-    link.id = "font-previews";
-    link.rel = "stylesheet";
-    link.href =
-      "https://fonts.googleapis.com/css2?" +
-      FONTS.map((f) => `family=${f[2].replace(/ /g, "+")}:wght@${f[3]}`).join(
-        "&",
-      ) +
-      "&display=swap&text=" +
-      encodeURIComponent(
-        "나의 라이브러리GaeguNanumPenScriptJuaHiMelodyPoorStory",
-      );
-    document.head.appendChild(link);
-  }, [tab]);
   // Titles/artists from the backup win over YouTube's when a track is restored.
   const serverMeta = useRef(new Map<string, LibTrack>());
   const [selected, setSelected] = useState<string[]>([]),
@@ -475,6 +452,10 @@ export default function Home() {
     sleepRef.current = v;
     setSleepState(v);
   }, []);
+  const changeView = (v: "list" | "grid") => {
+    setLibraryViewState(v);
+    void setSetting("library-view", v);
+  };
   const changeSort = (v: string) => {
     setSortState(v);
     void setSetting("library-sort", v);
@@ -577,6 +558,9 @@ export default function Home() {
         playerRestored.current = true;
         const savedSort = await setting("library-sort", "new");
         if (SORTS.includes(savedSort)) setSortState(savedSort);
+        const savedView = await setting("library-view", "list");
+        if (savedView === "grid" || savedView === "list")
+          setLibraryViewState(savedView);
         setHistory(await setting<string[]>("search-history", []));
         if (s.id) {
           const t = await getMeta(s.id);
@@ -877,9 +861,10 @@ export default function Home() {
     pfArmed.current = false;
     plog("load-start", { id: current.id, parts: current.parts || 0 });
     if (hit) plog("prefetch-hit", { id: current.id });
-    void (hit
-      ? Promise.resolve({ blob: hit, mem: true })
-      : trackAudio(current.id).then((blob) => ({ blob, mem: false }))
+    void (
+      hit
+        ? Promise.resolve({ blob: hit, mem: true })
+        : trackAudio(current.id).then((blob) => ({ blob, mem: false }))
     )
       .then(({ blob, mem }) => {
         plog("src-set", {
@@ -917,7 +902,9 @@ export default function Home() {
   const curMem = useRef<{ id: string; blob: Blob } | undefined>(undefined);
   const nextIdRef = useRef<() => string | undefined>(() => undefined);
   nextIdRef.current = () => {
-    const ids = queueRef.current.filter((id) => tracks.some((t) => t.id === id));
+    const ids = queueRef.current.filter((id) =>
+      tracks.some((t) => t.id === id),
+    );
     return prefetchNextId(ids, current?.id, repeat);
   };
   const runPrefetch = async () => {
@@ -979,7 +966,8 @@ export default function Home() {
     if (prefetched.current && prefetched.current.id !== nextPlanId)
       prefetched.current = undefined;
     // Already playing this song: look for the new next song soon.
-    if (nextPlanId && loadedId.current === current?.id && playing) armPrefetch(2000);
+    if (nextPlanId && loadedId.current === current?.id && playing)
+      armPrefetch(2000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nextPlanId, current?.id]);
   useEffect(
@@ -990,7 +978,9 @@ export default function Home() {
     [],
   );
   // --- Stall watchdog: autoplay after a track switch that never reaches `playing`. ---
-  const stallTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const stallTimer = useRef<ReturnType<typeof setTimeout> | undefined>(
+    undefined,
+  );
   const stallWatch = useRef(false);
   const stallRetries = useRef(0);
   const stopStall = () => {
@@ -1660,6 +1650,15 @@ export default function Home() {
             throw new Error(
               "받은 음원 조각이 맞지 않아 처음부터 다시 받아요. 잠시 후 다시 시도할게요.",
             );
+          // Cover colour for the player (DESIGN.md 3.3). Written to meta only, never tracks.
+          if (outcome === "added" && art?.size) {
+            const id = job.video_id;
+            void sampleTint(new Blob([art], { type: "image/jpeg" }))
+              .then((tint) =>
+                tint === undefined ? undefined : db.meta.update(id, { tint }),
+              )
+              .catch(() => {});
+          }
           await refresh();
           // iOS may grant persistent storage once there is something worth keeping.
           if (outcome === "added" && navigator.storage?.persist)
@@ -2236,6 +2235,8 @@ export default function Home() {
   }, [tracks, active, filter, sort, playsSnap]);
   // Dragging only makes sense for the saved playlist order (no filter, no selection).
   const reorderable = !!active && !filter && !selectionMode;
+  // An open playlist is always a list (also while selecting or filtering).
+  const gridView = libraryView === "grid" && !active;
   const listReorder = useReorder(
     "list",
     reorderable ? visible.map((t) => t.id) : [],
@@ -2276,6 +2277,8 @@ export default function Home() {
   const pending = jobs.filter((j) =>
     ["queued", "processing", "ready"].includes(j.status),
   ).length;
+  // Current song's cover colour for the mini and full player (DESIGN.md 3.3).
+  const tint = useTint(current);
   // Swipe the full player down to close it (DESIGN.md §10). Only starts from the upper
   // part of the sheet while it is scrolled to the top, so the seek bar and buttons work.
   const sheetRef = useRef<HTMLElement>(null);
@@ -2497,8 +2500,7 @@ export default function Home() {
       playOnLoad.current = false;
       stopStall();
       audio.current?.pause();
-    }
-    else if (
+    } else if (
       current &&
       (loadFailed.current === current.id || audio.current?.error)
     )
@@ -2570,7 +2572,13 @@ export default function Home() {
   // 아티스트순: one block per artist, each with a header (name, count, play that artist).
   const artistGroups = useMemo(() => groupByArtist(visible), [visible]);
   const toast = notice ? (
-    <div role="status" className="toast" onClick={() => setNotice("")}>
+    <div
+      role="status"
+      className={
+        "toast" + (expanded ? " over-player" : current ? " above-mini" : "")
+      }
+      onClick={() => setNotice("")}
+    >
       <span>{notice.text}</span>
       {notice.action && (
         <button
@@ -2645,11 +2653,10 @@ export default function Home() {
           </span>
           Tunely<span className="beta">BETA</span>
         </a>
-        <p className="sidebar-caption">A LITTLE SPACE FOR YOUR MUSIC</p>
         <nav>
           {[
-            ["library", "라이브러리", Library],
-            ["search", "음악 찾기", Search],
+            ["library", "보관함", Library],
+            ["search", "찾기", Search],
             ["playlists", "재생목록", ListMusic],
           ].map(([id, label, Icon]) => {
             const I = Icon as typeof Search;
@@ -2674,7 +2681,7 @@ export default function Home() {
           })}
         </nav>
         <div className="sidebar-lists">
-          <span>MY PLAYLISTS</span>
+          <span>재생목록</span>
           <button
             className="icon"
             aria-label="재생목록 만들기"
@@ -2724,16 +2731,6 @@ export default function Home() {
           <span className="mobile-brand">
             <Music2 size={22} /> Tunely
           </span>
-          <span className="breadcrumb">
-            내 음악 공간 <span>/</span>{" "}
-            {tab === "library"
-              ? active?.name || "라이브러리"
-              : tab === "search"
-                ? "음악 찾기"
-                : tab === "playlists"
-                  ? "재생목록"
-                  : "설정"}
-          </span>
           <div className="topbar-right">
             {/* PC agent status; when this phone is offline the PC status is unknown. */}
             {offline ? (
@@ -2754,6 +2751,23 @@ export default function Home() {
                     ? "PC 온라인"
                     : "PC 오프라인"}
               </span>
+            )}
+            {pending > 0 && (
+              <button
+                className="queue-link"
+                aria-label={`PC 저장 대기열 ${pending}곡 보기`}
+                onClick={() =>
+                  document.querySelector(".queue-panel")?.scrollIntoView({
+                    behavior: matchMedia("(prefers-reduced-motion: reduce)")
+                      .matches
+                      ? "auto"
+                      : "smooth",
+                    block: "start",
+                  })
+                }
+              >
+                <ArrowDownToLine size={14} /> PC 저장 {pending}
+              </button>
             )}
           </div>
         </header>
@@ -2790,118 +2804,94 @@ export default function Home() {
                   </div>
                 );
               })()}
-              <div className="section-heading">
-                <div>
-                  <span className="eyebrow">YOUR PERSONAL COLLECTION</span>
-                  <h1>
-                    {active?.name || "나의 라이브러리"}
-                    <span className="title-dot">.</span>
-                  </h1>
-                  <p>
-                    {active
-                      ? "취향대로 모은 소리를 순서대로 들어보세요."
-                      : "좋아하는 음악을 담아, 언제 어디서나."}
-                  </p>
-                </div>
-                {active ? (
+              <div className="lib-head">
+                <h1>{active?.name || "보관함"}</h1>
+                <span className="lib-count">{visible.length}곡</span>
+                {active && (
                   <button
-                    className="primary"
+                    className="secondary"
                     onClick={() => openPicker(active.id)}
                   >
-                    <Plus size={18} /> 곡 추가
-                  </button>
-                ) : (
-                  <button className="primary" onClick={() => setTab("search")}>
-                    <Plus size={18} /> 음악 담기
+                    <Plus size={16} /> 곡 추가
                   </button>
                 )}
               </div>
-              <div className="collection-banner">
-                <div>
-                  <span className="banner-kicker">
-                    <Headphones size={15} /> MADE FOR YOUR EVERYDAY
-                  </span>
-                  <h2>
-                    오늘의 순간에,
-                    <br />
-                    좋아하는 소리 한 곡.
-                  </h2>
-                  <p>네트워크가 없어도, 음악은 계속돼요.</p>
-                  <div className="banner-actions">
+              <label className="filter">
+                <Search size={16} />
+                <input
+                  aria-label="라이브러리 검색"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder="내 음악 검색"
+                />
+              </label>
+              <div className="lib-controls">
+                {!active && (
+                  <div className="view-chips" role="group" aria-label="보기">
                     <button
-                      className="banner-play"
-                      disabled={!visible.length}
-                      onClick={() =>
-                        startTrack(
-                          visible[0],
-                          visible.map((t) => t.id),
-                        )
-                      }
+                      className="chip-button"
+                      aria-pressed={!gridView}
+                      onClick={() => changeView("list")}
                     >
-                      <Play size={14} fill="currentColor" /> 전체 재생
+                      곡
                     </button>
                     <button
-                      className="banner-play alt"
-                      disabled={!visible.length}
-                      onClick={() => startShuffled(visible.map((t) => t.id))}
+                      className="chip-button"
+                      aria-pressed={gridView}
+                      onClick={() => changeView("grid")}
                     >
-                      <Shuffle size={14} /> 셔플 재생
+                      앨범
                     </button>
                   </div>
-                </div>
-                <div className="banner-photos" aria-hidden="true">
-                  {(visible.length ? visible.slice(0, 3) : [undefined]).map(
-                    (t, i) => (
-                      <div className="polaroid" key={t?.id ?? i}>
-                        {i === 0 && <span className="tape" />}
-                        <Cover track={t} />
-                      </div>
-                    ),
-                  )}
-                </div>
+                )}
+                <button
+                  className="play-all"
+                  aria-label="전체 재생"
+                  disabled={!visible.length}
+                  onClick={() =>
+                    startTrack(
+                      visible[0],
+                      visible.map((t) => t.id),
+                    )
+                  }
+                >
+                  <Play size={20} fill="currentColor" />
+                </button>
               </div>
-              <div className="library-toolbar">
-                <h3>
-                  {active ? "수록곡" : "모든 음악"}{" "}
-                  <span>{visible.length}</span>
-                </h3>
-                <div className="toolbar-controls">
-                  <label className="filter">
-                    <Search size={16} />
-                    <input
-                      aria-label="라이브러리 검색"
-                      value={filter}
-                      onChange={(e) => setFilter(e.target.value)}
-                      placeholder="내 음악 검색"
-                    />
-                  </label>
-                  {!active && (
-                    <span className="select-wrap">
-                      <select
-                        aria-label="정렬"
-                        value={sort}
-                        onChange={(e) => changeSort(e.target.value)}
-                      >
-                        <option value="new">최근 추가순</option>
-                        <option value="old">오래된순</option>
-                        <option value="title">제목순</option>
-                        <option value="artist">아티스트순</option>
-                        <option value="most">많이 들은 순</option>
-                        <option value="recent">최근 들은 순</option>
-                      </select>
-                    </span>
-                  )}
-                  <button
-                    className="chip-button"
-                    aria-pressed={selectionMode}
-                    onClick={() => {
-                      setSelectionMode(!selectionMode);
-                      setSelected([]);
-                    }}
-                  >
-                    {selectionMode ? "취소" : "선택"}
-                  </button>
-                </div>
+              <div className="lib-sub">
+                {!active && (
+                  <span className="select-wrap">
+                    <select
+                      aria-label="정렬"
+                      value={sort}
+                      onChange={(e) => changeSort(e.target.value)}
+                    >
+                      <option value="new">최근 추가순</option>
+                      <option value="old">오래된순</option>
+                      <option value="title">제목순</option>
+                      <option value="artist">아티스트순</option>
+                      <option value="most">많이 들은 순</option>
+                      <option value="recent">최근 들은 순</option>
+                    </select>
+                  </span>
+                )}
+                <button
+                  className="text-button"
+                  disabled={!visible.length}
+                  onClick={() => startShuffled(visible.map((t) => t.id))}
+                >
+                  <Shuffle size={16} /> 셔플 재생
+                </button>
+                <button
+                  className="text-button"
+                  aria-pressed={selectionMode}
+                  onClick={() => {
+                    setSelectionMode(!selectionMode);
+                    setSelected([]);
+                  }}
+                >
+                  {selectionMode ? "취소" : "선택"}
+                </button>
               </div>
               {selectionMode && (
                 <div className="selection-bar">
@@ -2973,17 +2963,24 @@ export default function Home() {
                   </button>
                 </div>
               )}
-              {visible.length ? (
+              {visible.length && gridView ? (
+                <div className="album-grid">
+                  {visible.map((t) => (
+                    <TrackCard
+                      key={t.id}
+                      t={t}
+                      current={current?.id === t.id}
+                      eq={current?.id === t.id && playing}
+                      selecting={selectionMode}
+                      checked={selectedSet.has(t.id)}
+                      onPlay={onRowPlay}
+                      onToggle={onRowToggle}
+                      onEdit={onRowEdit}
+                    />
+                  ))}
+                </div>
+              ) : visible.length ? (
                 <div className="track-table">
-                  <div
-                    className={"table-head" + (reorderable ? " has-grip" : "")}
-                  >
-                    <span>#</span>
-                    <span>제목 / 아티스트</span>
-                    <span>재생 시간</span>
-                    <span />
-                    {reorderable && <span />}
-                  </div>
                   {!active && sort === "artist"
                     ? artistGroups.map((g) => (
                         <div className="artist-group" key={g.artist + g.offset}>
@@ -3071,13 +3068,7 @@ export default function Home() {
           {tab === "search" && (
             <>
               <div className="section-heading">
-                <div>
-                  <span className="eyebrow">FIND YOUR NEXT FAVORITE</span>
-                  <h1>
-                    음악 찾기<span className="title-dot">.</span>
-                  </h1>
-                  <p>검색부터 저장까지, Tunely 안에서.</p>
-                </div>
+                <h1>찾기</h1>
               </div>
               <form className="search-form" onSubmit={search}>
                 <Search size={22} />
@@ -3183,73 +3174,109 @@ export default function Home() {
                     <h3>
                       검색 결과 <span>{results.length}</span>
                     </h3>
-                    <button
-                      className="primary"
-                      disabled={!picked.length || offline}
-                      onClick={() =>
-                        enqueue(results.filter((t) => picked.includes(t.id)))
-                      }
-                    >
-                      <ArrowDownToLine size={16} /> {picked.length || ""} 선택
-                      저장
-                    </button>
+                    {selectMode ? (
+                      <div className="toolbar-controls">
+                        <button
+                          className="text-button"
+                          onClick={() => {
+                            setSelectMode(false);
+                            setPicked([]);
+                          }}
+                        >
+                          취소
+                        </button>
+                        <button
+                          className="primary"
+                          disabled={!picked.length || offline}
+                          onClick={() => {
+                            void enqueue(
+                              results.filter((t) => picked.includes(t.id)),
+                            );
+                            setSelectMode(false);
+                          }}
+                        >
+                          <ArrowDownToLine size={16} />
+                          {picked.length ? `${picked.length}곡 담기` : "담기"}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        className="secondary"
+                        onClick={() => setSelectMode(true)}
+                      >
+                        여러 곡 선택
+                      </button>
+                    )}
                   </div>
                   <div className="result-grid">
-                    {results.map((t) => (
-                      <article
-                        className={
-                          "result-card " +
-                          (picked.includes(t.id) ? "picked" : "")
-                        }
-                        key={t.id}
-                      >
-                        <button
-                          className="result-select"
-                          onClick={() =>
-                            setPicked((s) =>
-                              s.includes(t.id)
-                                ? s.filter((id) => id !== t.id)
-                                : [...s, t.id],
-                            )
-                          }
-                          aria-label={`${t.title} 선택`}
-                        >
+                    {results.map((t) => {
+                      const on = picked.includes(t.id);
+                      const owned = tracks.some((x) => x.id === t.id);
+                      const art = (
+                        <>
                           <Cover track={t} large />
-                          <span className="result-check">
-                            {picked.includes(t.id) ? (
-                              <Check size={14} />
-                            ) : (
-                              <Plus size={14} />
-                            )}
-                          </span>
+                          {selectMode && (
+                            <span className="result-check">
+                              {on ? <Check size={16} /> : null}
+                            </span>
+                          )}
                           {!!t.duration && (
                             <span className="result-time">
                               {fmt(t.duration)}
                             </span>
                           )}
-                        </button>
-                        <b>{t.title}</b>
-                        <small>{t.artist}</small>
-                        {resultMeta(t) && (
-                          <small className="result-meta">{resultMeta(t)}</small>
-                        )}
-                        <button
-                          className="text-button"
-                          disabled={offline}
-                          onClick={() => enqueue([t])}
+                        </>
+                      );
+                      return (
+                        <article
+                          className={"result-card " + (on ? "picked" : "")}
+                          key={t.id}
                         >
-                          {tracks.some((x) => x.id === t.id) ? (
-                            <>
-                              <Check size={14} /> 보관 중
-                            </>
+                          {selectMode ? (
+                            <button
+                              className="result-select"
+                              aria-pressed={on}
+                              onClick={() =>
+                                setPicked((s) =>
+                                  on
+                                    ? s.filter((id) => id !== t.id)
+                                    : [...s, t.id],
+                                )
+                              }
+                              aria-label={`${t.title} 선택`}
+                            >
+                              {art}
+                            </button>
                           ) : (
-                            <>
-                              <ArrowDownToLine size={14} /> Tunely에 담기
-                            </>
+                            <div className="result-select">{art}</div>
                           )}
-                        </button>
-                      </article>
-                    ))}
+                          <div className="result-body">
+                            <b>{t.title}</b>
+                            <small>{t.artist}</small>
+                            {resultMeta(t) && (
+                              <small className="result-meta">
+                                {resultMeta(t)}
+                              </small>
+                            )}
+                            <button
+                              className="result-add"
+                              disabled={offline || owned}
+                              onClick={() => enqueue([t])}
+                            >
+                              {owned ? (
+                                <>
+                                  <Check size={16} /> 보관 중
+                                </>
+                              ) : (
+                                <>
+                                  <ArrowDownToLine size={16} /> 담기
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </article>
+                      );
+                    })}
                   </div>
                   {lastQuery &&
                     searchLimit < 60 &&
@@ -3291,19 +3318,13 @@ export default function Home() {
           {tab === "playlists" && (
             <>
               <div className="section-heading">
-                <div>
-                  <span className="eyebrow">A MIX OF YOUR OWN</span>
-                  <h1>
-                    재생목록<span className="title-dot">.</span>
-                  </h1>
-                  <p>순간과 기분에 맞춰 모아두세요.</p>
-                </div>
+                <h1>재생목록</h1>
                 <button className="primary" onClick={() => setListDialog(true)}>
                   <Plus size={18} /> 새 목록
                 </button>
               </div>
               <div className="playlist-grid">
-                {lists.map((l, i) => {
+                {lists.map((l) => {
                   const playable = l.tracks.filter((id) => trackIds.has(id));
                   const open = () => {
                     setActiveList(l.id);
@@ -3314,11 +3335,11 @@ export default function Home() {
                     <article className="playlist-card" key={l.id}>
                       <div className="playlist-cover">
                         <button
-                          className={"playlist-art color-" + (i % 4)}
+                          className="playlist-art"
+                          aria-label={`${l.name} 열기`}
                           onClick={open}
                         >
-                          <ListMusic size={44} />
-                          <span>{l.tracks.length} TRACKS</span>
+                          <ListMusic size={40} />
                         </button>
                         <button
                           className="playlist-play"
@@ -3334,11 +3355,11 @@ export default function Home() {
                           <Play size={20} fill="currentColor" />
                         </button>
                       </div>
-                      <button className="playlist-title" onClick={open}>
-                        {l.name}
-                      </button>
-                      <div>
-                        <span>{l.tracks.length}곡</span>
+                      <div className="playlist-info">
+                        <button className="playlist-title" onClick={open}>
+                          <b>{l.name}</b>
+                          <small>{l.tracks.length}곡</small>
+                        </button>
                         <button
                           className="icon"
                           aria-label={`${l.name} 메뉴`}
@@ -3352,323 +3373,289 @@ export default function Home() {
                     </article>
                   );
                 })}
-                <button
-                  className="playlist-create"
-                  onClick={() => setListDialog(true)}
-                >
-                  <Plus size={28} />
-                  <span>새 재생목록 만들기</span>
-                </button>
+                {!lists.length && (
+                  <button
+                    className="playlist-create"
+                    onClick={() => setListDialog(true)}
+                  >
+                    <Plus size={28} />
+                    <span>새 재생목록 만들기</span>
+                  </button>
+                )}
               </div>
             </>
           )}
           {tab === "settings" && (
             <>
               <div className="section-heading">
-                <div>
-                  <span className="eyebrow">KEEP IT PERSONAL</span>
-                  <h1>
-                    설정<span className="title-dot">.</span>
-                  </h1>
-                  <p>내 공간을 편안하게 관리해요.</p>
-                </div>
+                <h1>설정</h1>
               </div>
-              <div className="settings-card">
-                <h3>꾸미기</h3>
-                <p>이 기기에만 저장돼요. 바로 바뀝니다.</p>
-                <div className="look-group" role="group" aria-label="화면">
-                  <b>화면</b>
-                  <div className="look-options">
-                    {THEMES.map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.theme === id}
-                        onClick={() => setLook({ theme: id })}
-                      >
-                        {label}
-                      </button>
-                    ))}
+              <section className="settings-section" aria-labelledby="set-look">
+                <h2 id="set-look">화면</h2>
+                <div className="settings-card">
+                  <h3>꾸미기</h3>
+                  <p>이 기기에만 저장돼요. 바로 바뀝니다.</p>
+                  <div className="look-group" role="group" aria-label="화면">
+                    <b>화면</b>
+                    <div className="look-options">
+                      {THEMES.map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-pressed={look.theme === id}
+                          onClick={() => setLook({ theme: id })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
-                <div className="look-group" role="group" aria-label="포인트 색">
-                  <b>포인트 색</b>
-                  <div className="look-options">
-                    {ACCENTS.map(([id, label, hex]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.accent === id}
-                        onClick={() => setLook({ accent: id })}
-                      >
-                        <span className="swatch" style={{ background: hex }} />
-                        {label}
-                      </button>
-                    ))}
+              </section>
+              <section className="settings-section" aria-labelledby="set-store">
+                <h2 id="set-store">저장과 백업</h2>
+                <div className="settings-card">
+                  <HardDrive size={22} />
+                  <h3>기기 저장 공간</h3>
+                  <p>
+                    오디오 {bytes(tracks.reduce((n, t) => n + trackSize(t), 0))}{" "}
+                    · {tracks.length}곡
+                  </p>
+                  <div className="storage-bar">
+                    <span
+                      style={{
+                        width: storage.quota
+                          ? Math.min(
+                              (storage.usage / storage.quota) * 100,
+                              100,
+                            ) + "%"
+                          : "0%",
+                      }}
+                    />
+                  </div>
+                  <small>
+                    웹 저장소 {bytes(storage.usage)} / {bytes(storage.quota)} ·
+                    기기 전체 용량과 다를 수 있어요.
+                  </small>
+                  <div className="setting-row">
+                    <div>
+                      <b>저장소 자동 정리 보호</b>
+                      <small>
+                        {persistent
+                          ? "영구 저장이 허용되어 있어요."
+                          : persistent === false
+                            ? "현재 영구 저장이 허용되지 않았어요."
+                            : "이 브라우저에서 지원 여부를 확인하지 못했어요."}
+                      </small>
+                    </div>
+                    <button
+                      className="secondary"
+                      onClick={async () => {
+                        try {
+                          if (navigator.storage?.persist) {
+                            const ok = await navigator.storage.persist();
+                            setPersistent(ok);
+                            setNotice(
+                              ok
+                                ? "영구 저장이 허용되었습니다."
+                                : "브라우저가 허용하지 않았습니다. 홈 화면에 설치 후 다시 시도해 주세요.",
+                            );
+                          } else
+                            setNotice(
+                              "이 브라우저는 영구 저장 요청을 지원하지 않습니다.",
+                            );
+                        } catch (e) {
+                          setNotice(errorText(e));
+                        }
+                      }}
+                    >
+                      보호 요청
+                    </button>
                   </div>
                 </div>
-                <div className="look-group" role="group" aria-label="제목 글꼴">
-                  <b>제목 글꼴</b>
-                  <div className="look-options">
-                    {FONTS.map(([id, label, family, weight]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.font === id}
-                        onClick={() => setLook({ font: id })}
-                        style={{
-                          fontFamily: `"${family}", var(--font-body)`,
-                          fontWeight: weight,
-                        }}
-                      >
-                        <span className="font-sample">{label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="look-group" role="group" aria-label="아이콘">
-                  <b>아이콘</b>
-                  <div className="look-options">
-                    {ICON_SETS.map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.icons === id}
-                        onClick={() => setLook({ icons: id })}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-              <div className="settings-card">
-                <HardDrive size={22} />
-                <h3>기기 저장 공간</h3>
-                <p>
-                  오디오 {bytes(tracks.reduce((n, t) => n + trackSize(t), 0))} ·{" "}
-                  {tracks.length}곡
-                </p>
-                <div className="storage-bar">
-                  <span
-                    style={{
-                      width: storage.quota
-                        ? Math.min((storage.usage / storage.quota) * 100, 100) +
-                          "%"
-                        : "0%",
-                    }}
-                  />
-                </div>
-                <small>
-                  웹 저장소 {bytes(storage.usage)} / {bytes(storage.quota)} ·
-                  기기 전체 용량과 다를 수 있어요.
-                </small>
-                <div className="setting-row">
-                  <div>
-                    <b>저장소 자동 정리 보호</b>
-                    <small>
-                      {persistent
-                        ? "영구 저장이 허용되어 있어요."
-                        : persistent === false
-                          ? "현재 영구 저장이 허용되지 않았어요."
-                          : "이 브라우저에서 지원 여부를 확인하지 못했어요."}
-                    </small>
-                  </div>
-                  <button
-                    className="secondary"
-                    onClick={async () => {
-                      try {
-                        if (navigator.storage?.persist) {
-                          const ok = await navigator.storage.persist();
-                          setPersistent(ok);
-                          setNotice(
-                            ok
-                              ? "영구 저장이 허용되었습니다."
-                              : "브라우저가 허용하지 않았습니다. 홈 화면에 설치 후 다시 시도해 주세요.",
-                          );
-                        } else
-                          setNotice(
-                            "이 브라우저는 영구 저장 요청을 지원하지 않습니다.",
-                          );
-                      } catch (e) {
-                        setNotice(errorText(e));
-                      }
-                    }}
-                  >
-                    보호 요청
-                  </button>
-                </div>
-              </div>
-              <div className="settings-card">
-                <h3>보관함 백업</h3>
-                <p>
-                  곡 제목·아티스트와 재생목록만 서버에 백업해요. 음원은 백업하지
-                  않아요.
-                </p>
-                <small>
-                  {syncInfo.error
-                    ? `백업을 서버가 받아 주지 않아요 (오류 ${syncInfo.error}). 앱을 최신으로 업데이트해 주세요.`
-                    : syncInfo.pending
-                      ? `서버에 반영할 변경 ${syncInfo.pending}건 · 연결되면 자동으로 보내요`
-                      : syncInfo.lastSync
-                        ? `마지막 백업 ${new Date(syncInfo.lastSync).toLocaleString("ko-KR")}`
-                        : "아직 백업하지 않았어요."}
-                </small>
-                <div className="setting-actions">
-                  <button
-                    className="secondary"
-                    disabled={restoreBusy || offline}
-                    onClick={() => void openRestore()}
-                  >
-                    {restoreBusy ? (
-                      <LoaderCircle className="spin" size={15} />
-                    ) : (
-                      <ArrowDownToLine size={15} />
-                    )}
-                    보관함 복구
-                  </button>
-                </div>
-              </div>
-              <div className="settings-card">
-                <h3>알림</h3>
-                <p>PC가 곡을 준비하거나 저장에 실패하면 알림을 보내요.</p>
-                <small>
-                  {pushState === "unsupported"
-                    ? "홈 화면에 추가한 Tunely(iOS 16.4 이상)에서만 켤 수 있어요."
-                    : pushState === "denied"
-                      ? "알림이 차단되어 있어요. iPhone 설정 > 알림 > Tunely에서 허용해 주세요."
-                      : pushState === "on"
-                        ? "이 기기에서 알림을 받고 있어요."
-                        : "꺼져 있어요."}
-                </small>
-                {pushState !== "unsupported" && pushState !== "denied" && (
+                <div className="settings-card">
+                  <h3>보관함 백업</h3>
+                  <p>
+                    곡 제목·아티스트와 재생목록만 서버에 백업해요. 음원은
+                    백업하지 않아요.
+                  </p>
+                  <small>
+                    {syncInfo.error
+                      ? `백업을 서버가 받아 주지 않아요 (오류 ${syncInfo.error}). 앱을 최신으로 업데이트해 주세요.`
+                      : syncInfo.pending
+                        ? `서버에 반영할 변경 ${syncInfo.pending}건 · 연결되면 자동으로 보내요`
+                        : syncInfo.lastSync
+                          ? `마지막 백업 ${new Date(syncInfo.lastSync).toLocaleString("ko-KR")}`
+                          : "아직 백업하지 않았어요."}
+                  </small>
                   <div className="setting-actions">
-                    {pushState === "on" ? (
-                      <>
+                    <button
+                      className="secondary"
+                      disabled={restoreBusy || offline}
+                      onClick={() => void openRestore()}
+                    >
+                      {restoreBusy ? (
+                        <LoaderCircle className="spin" size={15} />
+                      ) : (
+                        <ArrowDownToLine size={15} />
+                      )}
+                      보관함 복구
+                    </button>
+                  </div>
+                </div>
+              </section>
+              <section className="settings-section" aria-labelledby="set-push">
+                <h2 id="set-push">알림</h2>
+                <div className="settings-card">
+                  <h3>알림</h3>
+                  <p>PC가 곡을 준비하거나 저장에 실패하면 알림을 보내요.</p>
+                  <small>
+                    {pushState === "unsupported"
+                      ? "홈 화면에 추가한 Tunely(iOS 16.4 이상)에서만 켤 수 있어요."
+                      : pushState === "denied"
+                        ? "알림이 차단되어 있어요. iPhone 설정 > 알림 > Tunely에서 허용해 주세요."
+                        : pushState === "on"
+                          ? "이 기기에서 알림을 받고 있어요."
+                          : "꺼져 있어요."}
+                  </small>
+                  {pushState !== "unsupported" && pushState !== "denied" && (
+                    <div className="setting-actions">
+                      {pushState === "on" ? (
+                        <>
+                          <button
+                            className="secondary"
+                            disabled={offline}
+                            onClick={() =>
+                              void api("push/test", {})
+                                .then(() =>
+                                  setNotice("테스트 알림을 보냈어요."),
+                                )
+                                .catch((e) => setNotice(errorText(e)))
+                            }
+                          >
+                            테스트 알림
+                          </button>
+                          <button
+                            className="text-button"
+                            onClick={() => void disablePush()}
+                          >
+                            알림 끄기
+                          </button>
+                        </>
+                      ) : (
                         <button
                           className="secondary"
-                          disabled={offline}
-                          onClick={() =>
-                            void api("push/test", {})
-                              .then(() => setNotice("테스트 알림을 보냈어요."))
-                              .catch((e) => setNotice(errorText(e)))
-                          }
+                          disabled={pushState === "busy" || offline}
+                          onClick={() => void enablePush()}
                         >
-                          테스트 알림
+                          {pushState === "busy" ? (
+                            <LoaderCircle className="spin" size={15} />
+                          ) : null}
+                          알림 켜기
                         </button>
-                        <button
-                          className="text-button"
-                          onClick={() => void disablePush()}
-                        >
-                          알림 끄기
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        className="secondary"
-                        disabled={pushState === "busy" || offline}
-                        onClick={() => void enablePush()}
-                      >
-                        {pushState === "busy" ? (
-                          <LoaderCircle className="spin" size={15} />
-                        ) : null}
-                        알림 켜기
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-              <div className="settings-card">
-                <h3>iPhone에 설치하기</h3>
-                <p>
-                  Safari에서 공유 버튼 → ‘홈 화면에 추가’를 선택하세요.
-                  <br />
-                  저장된 음악은 설치한 Tunely에서 오프라인으로 재생할 수 있어요.
-                </p>
-                <small>
-                  잠금 화면의 곡 전환은 iOS 버전에 따라 다를 수 있어요.
-                </small>
-              </div>
-              <div className="settings-card">
-                <h3>로그인 및 연결</h3>
-                <p>
-                  로그인 만료:{" "}
-                  {new Date(expires * 1000).toLocaleDateString("ko-KR")}
-                </p>
-                <div className="setting-actions">
-                  <button
-                    className="secondary"
-                    onClick={async () => {
-                      try {
-                        const r = await api("health");
-                        const d = await r.json();
-                        if (d.storage === false)
-                          return setHealth(
-                            "서버 저장소(Supabase)에 연결할 수 없어요. 잠시 후 다시 확인해 주세요.",
-                          );
-                        setHealth(
-                          `서버 연결됨 · yt-dlp ${d.yt_dlp} · PC 에이전트 ${d.agent_online ? "연결됨" : "꺼짐"}`,
-                        );
-                      } catch (e) {
-                        setHealth(errorText(e));
-                      }
-                    }}
-                  >
-                    서버 연결 확인
-                  </button>
-                  <button
-                    className="secondary"
-                    disabled={loggingOutUi}
-                    onClick={async () => {
-                      if (loggingOut.current) return;
-                      loggingOut.current = true;
-                      setLoggingOutUi(true);
-                      jobsAbort.current?.abort();
-                      receiveAbort.current?.abort();
-                      miscAbort.current?.abort();
-                      try {
+                      )}
+                    </div>
+                  )}
+                </div>
+              </section>
+              <section className="settings-section" aria-labelledby="set-acct">
+                <h2 id="set-acct">계정과 연결</h2>
+                <div className="settings-card">
+                  <h3>로그인 및 연결</h3>
+                  <p>
+                    로그인 만료:{" "}
+                    {new Date(expires * 1000).toLocaleDateString("ko-KR")}
+                  </p>
+                  <div className="setting-actions">
+                    <button
+                      className="secondary"
+                      onClick={async () => {
                         try {
-                          await api("auth/logout", {});
-                        } catch {
-                          setNotice(
-                            "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
+                          const r = await api("health");
+                          const d = await r.json();
+                          if (d.storage === false)
+                            return setHealth(
+                              "서버 저장소(Supabase)에 연결할 수 없어요. 잠시 후 다시 확인해 주세요.",
+                            );
+                          setHealth(
+                            `서버 연결됨 · yt-dlp ${d.yt_dlp} · PC 에이전트 ${d.agent_online ? "연결됨" : "꺼짐"}`,
                           );
-                          return;
+                        } catch (e) {
+                          setHealth(errorText(e));
                         }
-                        audio.current?.pause();
-                        abort.current?.abort();
-                        searchAbort.current?.abort();
+                      }}
+                    >
+                      서버 연결 확인
+                    </button>
+                    <button
+                      className="secondary"
+                      disabled={loggingOutUi}
+                      onClick={async () => {
+                        if (loggingOut.current) return;
+                        loggingOut.current = true;
+                        setLoggingOutUi(true);
                         jobsAbort.current?.abort();
                         receiveAbort.current?.abort();
                         miscAbort.current?.abort();
-                        setAuth(false);
-                        await setSetting("session-expiry", 0).catch(() => {});
-                      } finally {
-                        loggingOut.current = false;
-                        setLoggingOutUi(false);
-                      }
-                    }}
-                  >
-                    <LogOut size={15} />
-                    로그아웃
-                  </button>
+                        try {
+                          try {
+                            await api("auth/logout", {});
+                          } catch {
+                            setNotice(
+                              "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
+                            );
+                            return;
+                          }
+                          audio.current?.pause();
+                          abort.current?.abort();
+                          searchAbort.current?.abort();
+                          jobsAbort.current?.abort();
+                          receiveAbort.current?.abort();
+                          miscAbort.current?.abort();
+                          setAuth(false);
+                          await setSetting("session-expiry", 0).catch(() => {});
+                        } finally {
+                          loggingOut.current = false;
+                          setLoggingOutUi(false);
+                        }
+                      }}
+                    >
+                      <LogOut size={15} />
+                      로그아웃
+                    </button>
+                  </div>
+                  {health && <small className="health">{health}</small>}
                 </div>
-                {health && <small className="health">{health}</small>}
-              </div>
-              <div className="settings-card warning-card">
-                <h3>보관에 관한 안내</h3>
-                <p>
-                  iOS 저장 공간 정리, 앱·웹 데이터 삭제 시 음악과 재생목록이
-                  사라질 수 있습니다. 영구 저장이 허용되어도 사용자의 삭제까지
-                  막을 수는 없습니다. 원본 오디오는 별도로 보관해 주세요.
-                </p>
-                <small>Tunely {VERSION} · 개인용 MVP</small>
-                {updateReady && (
-                  <button className="text-button" onClick={applyUpdate}>
-                    새 버전 적용하고 다시 열기
-                  </button>
-                )}
-              </div>
+              </section>
+              <section className="settings-section" aria-labelledby="set-info">
+                <h2 id="set-info">정보</h2>
+                <div className="settings-card warning-card">
+                  <h3>보관에 관한 안내</h3>
+                  <p>
+                    iOS 저장 공간 정리, 앱·웹 데이터 삭제 시 음악과 재생목록이
+                    사라질 수 있습니다. 영구 저장이 허용되어도 사용자의 삭제까지
+                    막을 수는 없습니다. 원본 오디오는 별도로 보관해 주세요.
+                  </p>
+                  <small>Tunely {VERSION} · 개인용 MVP</small>
+                  {updateReady && (
+                    <button className="text-button" onClick={applyUpdate}>
+                      새 버전 적용하고 다시 열기
+                    </button>
+                  )}
+                </div>
+                <div className="settings-card">
+                  <h3>iPhone에 설치하기</h3>
+                  <p>
+                    Safari에서 공유 버튼 → ‘홈 화면에 추가’를 선택하세요.
+                    <br />
+                    저장된 음악은 설치한 Tunely에서 오프라인으로 재생할 수
+                    있어요.
+                  </p>
+                  <small>
+                    잠금 화면의 곡 전환은 iOS 버전에 따라 다를 수 있어요.
+                  </small>
+                </div>
+              </section>
             </>
           )}
           {(jobs.length > 0 || jobsDown) && (
@@ -3931,7 +3918,8 @@ export default function Home() {
         }}
       />
       {current && (
-        <div className="mini-player">
+        <div className="mini-player glass glass-tint" style={tintStyle(tint)}>
+          <span className="glass-rim" aria-hidden="true" />
           <button className="now-playing" onClick={() => setExpanded(true)}>
             <Cover track={current} />
             <span>
@@ -3983,7 +3971,8 @@ export default function Home() {
           </div>
         </div>
       )}
-      <nav className={"mobile-nav " + (current ? "with-player" : "")}>
+      <nav className="mobile-nav glass glass-light" aria-label="주 메뉴">
+        <span className="glass-rim" aria-hidden="true" />
         {[
           ["library", "보관함", Library],
           ["search", "찾기", Search],
@@ -3995,23 +3984,26 @@ export default function Home() {
             <button
               key={id as string}
               className={tab === id ? "active" : ""}
+              aria-current={tab === id ? "page" : undefined}
               onClick={() => {
                 setTab(id as string);
                 setActiveList(undefined);
                 setFilter("");
               }}
             >
-              <I size={20} />
+              {tab === id && <span className="tab-pill" aria-hidden="true" />}
+              <I size={22} />
               <span>{label as string}</span>
             </button>
           );
         })}
       </nav>
       {expanded && current && (
-        <div className="modal-backdrop">
+        <div className="modal-backdrop full-backdrop">
           <section
             ref={sheetRef}
             className="full-player"
+            style={tintStyle(tint)}
             onTouchStart={onSheetTouchStart}
             onTouchMove={onSheetTouchMove}
             onTouchEnd={onSheetTouchEnd}
@@ -4020,71 +4012,81 @@ export default function Home() {
             aria-modal="true"
             aria-label="오디오 플레이어"
           >
-            <span className="grabber" aria-hidden="true" />
-            <div className="modal-heading">
-              <button
-                className="icon"
-                aria-label="플레이어 닫기"
-                onClick={() => setExpanded(false)}
-              >
-                <ChevronDown />
-              </button>
-              <span className="eyebrow">NOW PLAYING</span>
-              <button
-                className="icon"
-                aria-label="음악 정보 수정"
-                onClick={() => setEdit({ ...current })}
-              >
-                <MoreHorizontal />
-              </button>
+            <div className="fp-hero">
+              <Cover track={current} large />
+              <span className="grabber" aria-hidden="true" />
+              <div className="fp-top">
+                <button
+                  className="icon glass glass-clear"
+                  aria-label="플레이어 닫기"
+                  onClick={() => setExpanded(false)}
+                >
+                  <span className="glass-rim" aria-hidden="true" />
+                  <ChevronDown />
+                </button>
+                <span className="fp-label">지금 재생 중</span>
+                <button
+                  className="icon glass glass-clear"
+                  aria-label="음악 정보 수정"
+                  onClick={() => setEdit({ ...current })}
+                >
+                  <span className="glass-rim" aria-hidden="true" />
+                  <MoreHorizontal />
+                </button>
+              </div>
             </div>
-            <Cover track={current} large />
-            <h2>{current.title}</h2>
-            <p>{current.artist}</p>
-            <SeekBar
-              audio={audio}
-              start={viewStart}
-              length={viewDur}
-              label="전체 플레이어 재생 위치"
-              idle={idlePos}
-              onSeek={seekView}
-            />
-            {enforce && (
-              <p className="trim-playing">
-                <span className="trim-stamp">구간</span>
-                원본 {fmt(rng.start)}–{fmt(rng.end)} 재생 중
-              </p>
-            )}
-            <div className="skip-row">
-              <button
-                className="text-button"
-                aria-label="10초 뒤로"
-                onClick={() => seekBy(-10)}
-              >
-                <RotateCcw size={16} /> 10초
-              </button>
-              <button
-                className="text-button"
-                aria-label="10초 앞으로"
-                onClick={() => seekBy(10)}
-              >
-                10초 <RotateCw size={16} />
-              </button>
+            <div className="fp-panel glass glass-dark">
+              <span className="glass-rim" aria-hidden="true" />
+              <h2>{current.title}</h2>
+              <p>{current.artist}</p>
+              {enforce && (
+                <p className="trim-playing">
+                  <span className="trim-stamp">구간</span>
+                  원본 {fmt(rng.start)}–{fmt(rng.end)} 재생 중
+                </p>
+              )}
+              <SeekBar
+                audio={audio}
+                start={viewStart}
+                length={viewDur}
+                label="전체 플레이어 재생 위치"
+                idle={idlePos}
+                onSeek={seekView}
+              />
+              <PlayerControls
+                size="full"
+                playing={playing}
+                shuffle={shuffle}
+                repeat={repeat}
+                onShuffle={toggleShuffle}
+                onPrev={() => next(-1)}
+                onTogglePlay={togglePlay}
+                onNext={() => next()}
+                onRepeat={cycleRepeat}
+              />
+              <div className="skip-row">
+                <button
+                  className="text-button"
+                  aria-label="10초 뒤로"
+                  onClick={() => seekBy(-10)}
+                >
+                  <RotateCcw size={16} /> 10초
+                </button>
+                <button
+                  className="text-button"
+                  aria-label="10초 앞으로"
+                  onClick={() => seekBy(10)}
+                >
+                  10초 <RotateCw size={16} />
+                </button>
+              </div>
             </div>
-            <PlayerControls
-              size="full"
-              playing={playing}
-              shuffle={shuffle}
-              repeat={repeat}
-              onShuffle={toggleShuffle}
-              onPrev={() => next(-1)}
-              onTogglePlay={togglePlay}
-              onNext={() => next()}
-              onRepeat={cycleRepeat}
-            />
-            <div className="speed-control">
-              <span>재생 속도</span>
-              <span className="select-wrap">
+            <div className="fp-pills">
+              <label className="pill glass glass-clear">
+                <span className="glass-rim" aria-hidden="true" />
+                <span>
+                  속도 <b>{speed}×</b>
+                </span>
                 <select
                   aria-label="재생 속도"
                   value={speed}
@@ -4096,14 +4098,19 @@ export default function Home() {
                     </option>
                   ))}
                 </select>
-              </span>
-            </div>
-            <div className="speed-control sleep-control">
-              <span>
-                수면 타이머
-                {sleep && <small className="sleep-left">{sleepLeft}</small>}
-              </span>
-              <span className="select-wrap">
+              </label>
+              <label className="pill glass glass-clear">
+                <span className="glass-rim" aria-hidden="true" />
+                <span>
+                  수면{" "}
+                  <b>
+                    {!sleep
+                      ? "끄기"
+                      : sleep.mode === "time"
+                        ? sleepLeft.replace(" 남음", "")
+                        : sleepLeft}
+                  </b>
+                </span>
                 <select
                   aria-label="수면 타이머"
                   value={
@@ -4121,7 +4128,24 @@ export default function Home() {
                     </option>
                   ))}
                 </select>
-              </span>
+              </label>
+              <button
+                className="pill glass glass-clear"
+                onClick={() =>
+                  sheetRef.current?.querySelector(".up-next")?.scrollIntoView({
+                    behavior: matchMedia("(prefers-reduced-motion: reduce)")
+                      .matches
+                      ? "auto"
+                      : "smooth",
+                    block: "start",
+                  })
+                }
+              >
+                <span className="glass-rim" aria-hidden="true" />
+                <span>
+                  다음 재생 <b>{upcoming.length}곡</b>
+                </span>
+              </button>
             </div>
             <button
               className="secondary wide"

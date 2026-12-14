@@ -73,26 +73,32 @@ export function SeekBar({
   const at = Math.min(length, Math.max(0, pos - start));
   return (
     <div className="seek">
-      <span>{fmt(at)}</span>
-      <input
-        aria-label={label}
-        style={
-          {
-            "--pct": `${length ? Math.min(100, (at / length) * 100) : 0}%`,
-          } as CSSProperties
-        }
-        type="range"
-        min="0"
-        max={length || 1}
-        step="0.1"
-        value={at}
-        onChange={(e) => {
-          const v = Number(e.target.value);
-          onSeek(v);
-          setPos(start + v);
-        }}
-      />
-      <span>{fmt(length)}</span>
+      <span className="seek-cur">{fmt(at)}</span>
+      <div className="seek-bar">
+        <span
+          className="seek-fill"
+          aria-hidden="true"
+          style={
+            {
+              "--pct": `${length ? Math.min(100, (at / length) * 100) : 0}%`,
+            } as CSSProperties
+          }
+        />
+        <input
+          aria-label={label}
+          type="range"
+          min="0"
+          max={length || 1}
+          step="0.1"
+          value={at}
+          onChange={(e) => {
+            const v = Number(e.target.value);
+            onSeek(v);
+            setPos(start + v);
+          }}
+        />
+      </div>
+      <span className="seek-len">{fmt(length)}</span>
     </div>
   );
 }

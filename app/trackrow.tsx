@@ -50,6 +50,17 @@ const sameMeta = (a: Meta, b: Meta) =>
     a.trim?.end === b.trim?.end &&
     sameArt(a.art, b.art));
 
+/** Three bars shown while the song plays (DESIGN.md 8: 재생 중 이퀄라이저). */
+function Equalizer() {
+  return (
+    <span className="equalizer" role="img" aria-label="재생 중">
+      <i />
+      <i />
+      <i />
+    </span>
+  );
+}
+
 function Row({
   t,
   no,
@@ -76,11 +87,7 @@ function Row({
         />
       ) : (
         <span className="row-no">
-          {eq ? (
-            <span className="equalizer">▮▮▮</span>
-          ) : (
-            String(no).padStart(2, "0")
-          )}
+          {String(no).padStart(2, "0")}
         </span>
       )}
       <button
@@ -89,9 +96,11 @@ function Row({
       >
         <Cover track={t} />
         <span>
-          <b>{t.title}</b>
+          <b>
+            {eq && <Equalizer />}
+            {t.title}
+          </b>
           <small>
-            {t.trim && <span className="codec-badge">구간</span>}
             {t.codec === "aac" && (
               <span
                 className="codec-badge"
@@ -105,6 +114,7 @@ function Row({
         </span>
       </button>
       <span className="track-duration">
+        {t.trim && <span className="codec-badge">구간</span>}
         {fmt(t.trim ? trackRange(t).length : t.duration)}
       </span>
       <button
@@ -129,6 +139,68 @@ export const TrackRow = memo(
     !a.reorder &&
     !b.reorder &&
     a.no === b.no &&
+    a.current === b.current &&
+    a.eq === b.eq &&
+    a.selecting === b.selecting &&
+    a.checked === b.checked &&
+    a.onPlay === b.onPlay &&
+    a.onToggle === b.onToggle &&
+    a.onEdit === b.onEdit &&
+    sameMeta(a.t, b.t),
+);
+
+export type TrackCardProps = Omit<TrackRowProps, "no" | "reorder">;
+
+function Card({
+  t,
+  current,
+  eq,
+  selecting,
+  checked,
+  onPlay,
+  onToggle,
+  onEdit,
+}: TrackCardProps) {
+  return (
+    <div className={"album-card " + (current ? "is-current" : "")}>
+      <button
+        className="album-main"
+        onClick={() => (selecting ? onToggle(t.id) : onPlay(t.id))}
+      >
+        <Cover track={t} large />
+        <b>
+          {eq && <Equalizer />}
+          {t.title}
+        </b>
+        <small>
+          {t.trim && <span className="codec-badge">구간</span>}
+          {t.artist}
+        </small>
+      </button>
+      {selecting ? (
+        <input
+          className="album-check"
+          aria-label={`${t.title} 선택`}
+          type="checkbox"
+          checked={checked}
+          onChange={() => onToggle(t.id)}
+        />
+      ) : (
+        <button
+          className="icon subtle album-more"
+          aria-label={`${t.title} 수정`}
+          onClick={() => onEdit(t.id)}
+        >
+          <MoreHorizontal size={20} />
+        </button>
+      )}
+    </div>
+  );
+}
+
+export const TrackCard = memo(
+  Card,
+  (a, b) =>
     a.current === b.current &&
     a.eq === b.eq &&
     a.selecting === b.selecting &&

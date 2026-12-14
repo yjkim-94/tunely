@@ -1,0 +1,105 @@
+/*
+ * Tunely tokens. Every value here comes from DESIGN.md; change that file first.
+ * Neutral UI; the player surfaces take the current song's cover colour (--cover*),
+ * set inline per song. Glass material lives in glass.css.
+ */
+
+/* ---------- tokens: light (default) ---------- */
+:root {
+  --bg: #f4f4f2;
+  --surface: #ffffff;
+  --surface-2: #ebebe7;
+  --text: #151515;
+  --text-2: #5c5c57;
+  --line-color: #e2e2dd;
+  --ink: #151515;
+  --ink-on: #ffffff;
+  --backdrop: rgba(10, 12, 20, 0.4);
+
+  --danger: #b42318;
+  --success: #2f6b3f;
+  --warning: #7f5200;
+
+  /* default cover colour; replaced inline per song (app/tint.ts) */
+  --cover: #2f3136;
+  --cover-ink: #ffffff;
+  --cover-ink-2: #d6d6d6;
+  --cover-accent: #ffffff;
+
+  --font-body:
+    -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", system-ui,
+    sans-serif;
+
+  --text-display: 32px;
+  --text-h2: 24px;
+  --text-h3: 19px;
+  --text-lg: 17px;
+  --text-md: 15px;
+  --text-sm: 13px;
+  --text-xs: 11px;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+  --space-12: 48px;
+
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 20px;
+  --r-pill: 999px;
+
+  --shadow-float:
+    0 12px 32px rgba(10, 14, 30, 0.22), 0 2px 6px rgba(10, 14, 30, 0.12);
+
+  --dur-press: 120ms;
+  --dur-state: 180ms;
+  --dur-sheet: 280ms;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+
+  --gutter-l: max(16px, env(safe-area-inset-left));
+  --gutter-r: max(16px, env(safe-area-inset-right));
+  --safe-b: env(safe-area-inset-bottom);
+  color-scheme: light;
+}
+
+/* ---------- tokens: dark ---------- */
+:root[data-theme="night"] {
+  --bg: #0f0f10;
+  --surface: #1b1b1d;
+  --surface-2: #26262a;
+  --text: #f2f2f0;
+  --text-2: #a6a6a0;
+  --line-color: #2c2c30;
+  --ink: #f2f2f0;
+  --ink-on: #111111;
+  --backdrop: rgba(0, 0, 0, 0.6);
+  --danger: #ff8f80;
+  --success: #7fd18b;
+  --warning: #f2b84b;
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+  color-scheme: dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    --bg: #0f0f10;
+    --surface: #1b1b1d;
+    --surface-2: #26262a;
+    --text: #f2f2f0;
+    --text-2: #a6a6a0;
+    --line-color: #2c2c30;
+    --ink: #f2f2f0;
+    --ink-on: #111111;
+    --backdrop: rgba(0, 0, 0, 0.6);
+    --danger: #ff8f80;
+    --success: #7fd18b;
+    --warning: #f2b84b;
+    --shadow-float:
+      0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+    color-scheme: dark;
+  }
+}
