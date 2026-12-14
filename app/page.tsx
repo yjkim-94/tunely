@@ -91,7 +91,7 @@ import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
 import { SeekBar } from "./seekbar";
 import { PlayerControls } from "./controls";
-import { TrackRow } from "./trackrow";
+import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
 
 if (typeof window !== "undefined") installSyncHooks();
@@ -324,6 +324,7 @@ export default function Home() {
     [activeList, setActiveList] = useState<string>(),
     [filter, setFilter] = useState(""),
     [sort, setSortState] = useState("new"),
+    [libraryView, setLibraryViewState] = useState<"list" | "grid">("list"),
     [plays, setPlays] = useState<Record<string, PlayStat>>({}),
     [listEdit, setListEdit] = useState<{ id: string; name: string } | null>(
       null,
@@ -454,6 +455,10 @@ export default function Home() {
     sleepRef.current = v;
     setSleepState(v);
   }, []);
+  const changeView = (v: "list" | "grid") => {
+    setLibraryViewState(v);
+    void setSetting("library-view", v);
+  };
   const changeSort = (v: string) => {
     setSortState(v);
     void setSetting("library-sort", v);
@@ -556,6 +561,9 @@ export default function Home() {
         playerRestored.current = true;
         const savedSort = await setting("library-sort", "new");
         if (SORTS.includes(savedSort)) setSortState(savedSort);
+        const savedView = await setting("library-view", "list");
+        if (savedView === "grid" || savedView === "list")
+          setLibraryViewState(savedView);
         setHistory(await setting<string[]>("search-history", []));
         if (s.id) {
           const t = await getMeta(s.id);
@@ -1901,6 +1909,8 @@ export default function Home() {
   }, [tracks, active, filter, sort, playsSnap]);
   // Dragging only makes sense for the saved playlist order (no filter, no selection).
   const reorderable = !!active && !filter && !selectionMode;
+  // Dragging needs the list; a playlist in its saved order always shows as a list.
+  const gridView = libraryView === "grid" && !reorderable;
   const listReorder = useReorder(
     "list",
     reorderable ? visible.map((t) => t.id) : [],
@@ -2306,11 +2316,10 @@ export default function Home() {
           </span>
           Tunely<span className="beta">BETA</span>
         </a>
-        <p className="sidebar-caption">A LITTLE SPACE FOR YOUR MUSIC</p>
         <nav>
           {[
-            ["library", "라이브러리", Library],
-            ["search", "음악 찾기", Search],
+            ["library", "보관함", Library],
+            ["search", "찾기", Search],
             ["playlists", "재생목록", ListMusic],
           ].map(([id, label, Icon]) => {
             const I = Icon as typeof Search;
@@ -2335,7 +2344,7 @@ export default function Home() {
           })}
         </nav>
         <div className="sidebar-lists">
-          <span>MY PLAYLISTS</span>
+          <span>재생목록</span>
           <button
             className="icon"
             aria-label="재생목록 만들기"
@@ -2384,16 +2393,6 @@ export default function Home() {
         <header className="topbar">
           <span className="mobile-brand">
             <Music2 size={22} /> Tunely
-          </span>
-          <span className="breadcrumb">
-            내 음악 공간 <span>/</span>{" "}
-            {tab === "library"
-              ? active?.name || "라이브러리"
-              : tab === "search"
-                ? "음악 찾기"
-                : tab === "playlists"
-                  ? "재생목록"
-                  : "설정"}
           </span>
           <div className="topbar-right">
             {/* PC agent status; when this phone is offline the PC status is unknown. */}
@@ -2451,118 +2450,92 @@ export default function Home() {
                   </div>
                 );
               })()}
-              <div className="section-heading">
-                <div>
-                  <span className="eyebrow">YOUR PERSONAL COLLECTION</span>
-                  <h1>
-                    {active?.name || "나의 라이브러리"}
-                    <span className="title-dot">.</span>
-                  </h1>
-                  <p>
-                    {active
-                      ? "취향대로 모은 소리를 순서대로 들어보세요."
-                      : "좋아하는 음악을 담아, 언제 어디서나."}
-                  </p>
-                </div>
-                {active ? (
+              <div className="lib-head">
+                <h1>{active?.name || "보관함"}</h1>
+                <span className="lib-count">{visible.length}곡</span>
+                {active && (
                   <button
-                    className="primary"
+                    className="secondary"
                     onClick={() => openPicker(active.id)}
                   >
-                    <Plus size={18} /> 곡 추가
-                  </button>
-                ) : (
-                  <button className="primary" onClick={() => setTab("search")}>
-                    <Plus size={18} /> 음악 담기
+                    <Plus size={16} /> 곡 추가
                   </button>
                 )}
               </div>
-              <div className="collection-banner">
-                <div>
-                  <span className="banner-kicker">
-                    <Headphones size={15} /> MADE FOR YOUR EVERYDAY
-                  </span>
-                  <h2>
-                    오늘의 순간에,
-                    <br />
-                    좋아하는 소리 한 곡.
-                  </h2>
-                  <p>네트워크가 없어도, 음악은 계속돼요.</p>
-                  <div className="banner-actions">
-                    <button
-                      className="banner-play"
-                      disabled={!visible.length}
-                      onClick={() =>
-                        startTrack(
-                          visible[0],
-                          visible.map((t) => t.id),
-                        )
-                      }
-                    >
-                      <Play size={14} fill="currentColor" /> 전체 재생
-                    </button>
-                    <button
-                      className="banner-play alt"
-                      disabled={!visible.length}
-                      onClick={() => startShuffled(visible.map((t) => t.id))}
-                    >
-                      <Shuffle size={14} /> 셔플 재생
-                    </button>
-                  </div>
-                </div>
-                <div className="banner-photos" aria-hidden="true">
-                  {(visible.length ? visible.slice(0, 3) : [undefined]).map(
-                    (t, i) => (
-                      <div className="polaroid" key={t?.id ?? i}>
-                        {i === 0 && <span className="tape" />}
-                        <Cover track={t} />
-                      </div>
-                    ),
-                  )}
-                </div>
-              </div>
-              <div className="library-toolbar">
-                <h3>
-                  {active ? "수록곡" : "모든 음악"}{" "}
-                  <span>{visible.length}</span>
-                </h3>
-                <div className="toolbar-controls">
-                  <label className="filter">
-                    <Search size={16} />
-                    <input
-                      aria-label="라이브러리 검색"
-                      value={filter}
-                      onChange={(e) => setFilter(e.target.value)}
-                      placeholder="내 음악 검색"
-                    />
-                  </label>
-                  {!active && (
-                    <span className="select-wrap">
-                      <select
-                        aria-label="정렬"
-                        value={sort}
-                        onChange={(e) => changeSort(e.target.value)}
-                      >
-                        <option value="new">최근 추가순</option>
-                        <option value="old">오래된순</option>
-                        <option value="title">제목순</option>
-                        <option value="artist">아티스트순</option>
-                        <option value="most">많이 들은 순</option>
-                        <option value="recent">최근 들은 순</option>
-                      </select>
-                    </span>
-                  )}
+              <label className="filter">
+                <Search size={16} />
+                <input
+                  aria-label="라이브러리 검색"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  placeholder="내 음악 검색"
+                />
+              </label>
+              <div className="lib-controls">
+                <div className="view-chips" role="group" aria-label="보기">
                   <button
                     className="chip-button"
-                    aria-pressed={selectionMode}
-                    onClick={() => {
-                      setSelectionMode(!selectionMode);
-                      setSelected([]);
-                    }}
+                    aria-pressed={!gridView}
+                    onClick={() => changeView("list")}
                   >
-                    {selectionMode ? "취소" : "선택"}
+                    곡
+                  </button>
+                  <button
+                    className="chip-button"
+                    aria-pressed={gridView}
+                    onClick={() => changeView("grid")}
+                  >
+                    앨범
                   </button>
                 </div>
+                <button
+                  className="play-all"
+                  aria-label="전체 재생"
+                  disabled={!visible.length}
+                  onClick={() =>
+                    startTrack(
+                      visible[0],
+                      visible.map((t) => t.id),
+                    )
+                  }
+                >
+                  <Play size={20} fill="currentColor" />
+                </button>
+              </div>
+              <div className="lib-sub">
+                {!active && (
+                  <span className="select-wrap">
+                    <select
+                      aria-label="정렬"
+                      value={sort}
+                      onChange={(e) => changeSort(e.target.value)}
+                    >
+                      <option value="new">최근 추가순</option>
+                      <option value="old">오래된순</option>
+                      <option value="title">제목순</option>
+                      <option value="artist">아티스트순</option>
+                      <option value="most">많이 들은 순</option>
+                      <option value="recent">최근 들은 순</option>
+                    </select>
+                  </span>
+                )}
+                <button
+                  className="text-button"
+                  disabled={!visible.length}
+                  onClick={() => startShuffled(visible.map((t) => t.id))}
+                >
+                  <Shuffle size={16} /> 셔플 재생
+                </button>
+                <button
+                  className="text-button"
+                  aria-pressed={selectionMode}
+                  onClick={() => {
+                    setSelectionMode(!selectionMode);
+                    setSelected([]);
+                  }}
+                >
+                  {selectionMode ? "취소" : "선택"}
+                </button>
               </div>
               {selectionMode && (
                 <div className="selection-bar">
@@ -2634,17 +2607,24 @@ export default function Home() {
                   </button>
                 </div>
               )}
-              {visible.length ? (
+              {visible.length && gridView ? (
+                <div className="album-grid">
+                  {visible.map((t) => (
+                    <TrackCard
+                      key={t.id}
+                      t={t}
+                      current={current?.id === t.id}
+                      eq={current?.id === t.id && playing}
+                      selecting={selectionMode}
+                      checked={selectedSet.has(t.id)}
+                      onPlay={onRowPlay}
+                      onToggle={onRowToggle}
+                      onEdit={onRowEdit}
+                    />
+                  ))}
+                </div>
+              ) : visible.length ? (
                 <div className="track-table">
-                  <div
-                    className={"table-head" + (reorderable ? " has-grip" : "")}
-                  >
-                    <span>#</span>
-                    <span>제목 / 아티스트</span>
-                    <span>재생 시간</span>
-                    <span />
-                    {reorderable && <span />}
-                  </div>
                   {!active && sort === "artist"
                     ? artistGroups.map((g) => (
                         <div className="artist-group" key={g.artist + g.offset}>
@@ -3616,7 +3596,8 @@ export default function Home() {
           </div>
         </div>
       )}
-      <nav className={"mobile-nav " + (current ? "with-player" : "")}>
+      <nav className="mobile-nav glass glass-light" aria-label="주 메뉴">
+        <span className="glass-rim" aria-hidden="true" />
         {[
           ["library", "보관함", Library],
           ["search", "찾기", Search],
@@ -3628,13 +3609,19 @@ export default function Home() {
             <button
               key={id as string}
               className={tab === id ? "active" : ""}
+              aria-current={tab === id ? "page" : undefined}
               onClick={() => {
                 setTab(id as string);
                 setActiveList(undefined);
                 setFilter("");
               }}
             >
-              <I size={20} />
+              {tab === id && (
+                <span className="tab-pill glass glass-light" aria-hidden="true">
+                  <span className="glass-rim" />
+                </span>
+              )}
+              <I size={22} />
               <span>{label as string}</span>
             </button>
           );
