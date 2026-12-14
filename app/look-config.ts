@@ -1,58 +1,39 @@
 /**
- * "꾸미기" settings (server-safe part): theme, accent, title font and icon set (DESIGN.md §13).
- * Stored per device in localStorage and applied as data attributes on <html>.
+ * "꾸미기" settings (server-safe part): theme only (DESIGN.md).
+ * Stored per device in localStorage and applied as data-theme on <html>.
  * layout.tsx runs the same logic inline before first paint to avoid a flash.
+ * Old saved values (accent, font, icons) are ignored.
  */
 
 export type Look = {
   theme: "auto" | "day" | "night";
-  accent: "forest" | "tomato" | "cobalt" | "roast";
-  font: "gaegu" | "nanum-pen" | "jua" | "hi-melody" | "poor-story";
-  icons: "hand" | "lucide";
 };
-export const DEFAULT_LOOK: Look = {
-  theme: "auto",
-  accent: "forest",
-  font: "gaegu",
-  icons: "hand",
-};
+export const DEFAULT_LOOK: Look = { theme: "auto" };
 export const LOOK_KEY = "tunely-look";
 
 export const THEMES: [Look["theme"], string][] = [
   ["auto", "자동"],
-  ["day", "낮의 노트"],
-  ["night", "밤의 노트"],
-];
-export const ACCENTS: [Look["accent"], string, string][] = [
-  ["forest", "지금 초록", "#366348"],
-  ["tomato", "토마토 레드", "#c8392f"],
-  ["cobalt", "코발트 블루", "#2f5fd0"],
-  ["roast", "홍차 브라운", "#7a4a2a"],
-];
-// family = Google Fonts family name, weight = the one weight we load.
-export const FONTS: [Look["font"], string, string, number][] = [
-  ["gaegu", "Gaegu", "Gaegu", 700],
-  ["nanum-pen", "Nanum Pen Script", "Nanum Pen Script", 400],
-  ["jua", "Jua", "Jua", 400],
-  ["hi-melody", "Hi Melody", "Hi Melody", 400],
-  ["poor-story", "Poor Story", "Poor Story", 400],
-];
-export const ICON_SETS: [Look["icons"], string][] = [
-  ["hand", "손그림"],
-  ["lucide", "깔끔한 선"],
+  ["day", "밝게"],
+  ["night", "어둡게"],
 ];
 
-export function fontHref(font: Look["font"]) {
-  const f = FONTS.find((x) => x[0] === font) || FONTS[0];
-  return `https://fonts.googleapis.com/css2?family=${f[2].replace(/ /g, "+")}:wght@${f[3]}&display=swap`;
+export const THEME_COLOR = { light: "#f4f4f2", dark: "#0f0f10" };
+
+/** Keeps only known fields; anything else (including old accent/font/icons) is dropped. */
+export function validLook(raw: unknown): Look {
+  const t =
+    raw && typeof raw === "object" ? (raw as Record<string, unknown>).theme : undefined;
+  return {
+    theme: THEMES.some((x) => x[0] === t) ? (t as Look["theme"]) : DEFAULT_LOOK.theme,
+  };
 }
 
 /** Inline script for <head>: same as applyLook, before React loads. */
 export const EARLY_LOOK_SCRIPT = `(function(){try{
-var d=${JSON.stringify(DEFAULT_LOOK)},l={};try{l=JSON.parse(localStorage.getItem(${JSON.stringify(LOOK_KEY)})||"{}")}catch(e){}
-var ok={theme:${JSON.stringify(THEMES.map((t) => t[0]))},accent:${JSON.stringify(ACCENTS.map((a) => a[0]))},font:${JSON.stringify(FONTS.map((f) => f[0]))},icons:${JSON.stringify(ICON_SETS.map((i) => i[0]))}};
-var g=function(k){return ok[k].indexOf(l[k])>=0?l[k]:d[k]};
-var r=document.documentElement;r.dataset.theme=g("theme");r.dataset.accent=g("accent");r.dataset.titleFont=g("font");r.dataset.icons=g("icons");
-var fonts=${JSON.stringify(Object.fromEntries(FONTS.map((f) => [f[0], fontHref(f[0])])))};
-var k=document.createElement("link");k.id="title-font";k.rel="stylesheet";k.href=fonts[g("font")];document.head.appendChild(k);
+var l={};try{l=JSON.parse(localStorage.getItem(${JSON.stringify(LOOK_KEY)})||"{}")||{}}catch(e){}
+var t=${JSON.stringify(THEMES.map((x) => x[0]))}.indexOf(l.theme)>=0?l.theme:${JSON.stringify(DEFAULT_LOOK.theme)};
+var r=document.documentElement;r.dataset.theme=t;
+var n=t==="night"||(t==="auto"&&matchMedia("(prefers-color-scheme: dark)").matches);
+var m=document.querySelector('meta[name="theme-color"]');
+if(m)m.setAttribute("content",n?${JSON.stringify(THEME_COLOR.dark)}:${JSON.stringify(THEME_COLOR.light)});
 }catch(e){}})();`;

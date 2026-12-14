@@ -100,31 +100,6 @@ small {
 svg {
   flex-shrink: 0;
 }
-.title-font {
-  font-family: var(--font-title);
-  font-weight: var(--title-weight);
-}
-
-/* hand-drawn icons (DESIGN.md §7) */
-.hand-icon .f {
-  fill: currentColor;
-  fill-opacity: 0.22;
-}
-.hand-icon.solid .f {
-  fill-opacity: 1;
-}
-.hand-icon .d {
-  fill: currentColor;
-  stroke: none;
-}
-.hand-ghost {
-  opacity: 0.33;
-  transform: translate(0.35px, 0.25px);
-  filter: url(#tunely-wob2);
-}
-.hand-main {
-  filter: url(#tunely-wob1);
-}
 
 /* ---------- buttons ---------- */
 .primary,

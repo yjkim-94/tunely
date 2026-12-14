@@ -470,20 +470,6 @@ progress::-moz-progress-bar {
   background: var(--ink);
   color: var(--paper);
 }
-.swatch {
-  width: 16px;
-  height: 16px;
-  border-radius: 50%;
-  border: 1.5px solid var(--ink);
-}
-.look-options button[aria-pressed="true"] .swatch {
-  border-color: var(--paper);
-}
-.font-sample {
-  font-size: calc(18px * var(--sample-scale, 1));
-  font-weight: inherit;
-}
-
 
 @media (max-width: 719px) {
   .search-form .primary span {
