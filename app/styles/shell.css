@@ -470,6 +470,22 @@ main {
 .picker > input {
   width: 100%;
 }
+.code-find {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
+  margin-top: var(--space-2);
+}
+.dialog .code-find input {
+  flex: 1;
+  min-width: 0;
+  margin-top: 0;
+}
+.code-error {
+  color: var(--danger);
+  font-size: var(--text-sm);
+  margin: calc(var(--space-2) * -1) 0 var(--space-2);
+}
 .picker-list {
   margin-top: var(--space-3);
   max-height: 52dvh;

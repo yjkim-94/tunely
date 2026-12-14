@@ -30,13 +30,25 @@ export function recentlyActive(lastSeen: string | null, now: number): boolean {
   return Number.isFinite(t) && now - t <= WEEK;
 }
 
-/** Adopt only a real other device, and only while this install has no songs or playlists. */
-export function shouldAdopt(
-  target: string,
-  current: string,
-  localItems: number,
-): boolean {
-  return target !== "legacy" && target !== current && localItems === 0;
+/** Where a restore comes from: this device, a device found by recovery code, or the pre-device backup. */
+export type RestoreKind = "self" | "code" | "legacy";
+
+/** Adopt only a device found by its code, and only while this install has no songs or playlists. */
+export function shouldAdopt(kind: RestoreKind, localItems: number): boolean {
+  return kind === "code" && localItems === 0;
+}
+
+const CODE = /^[23456789ABCDEFGHJKMNPQRSTUVWXYZ]{8}$/;
+
+/** Recovery code as the server stores it (upper-case, no dash or spaces), or null if malformed. */
+export function normalizeCode(s: string): string | null {
+  const c = s.toUpperCase().replace(/[-\s]/g, "");
+  return CODE.test(c) ? c : null;
+}
+
+/** Recovery code for display: XXXX-XXXX. */
+export function formatCode(code: string): string {
+  return code.length === 8 ? code.slice(0, 4) + "-" + code.slice(4) : code;
 }
 
 /** localStorage key marking that the first full backup for this device was queued. */

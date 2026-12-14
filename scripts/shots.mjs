@@ -161,36 +161,33 @@ async function mockApi(ctx, { loggedIn }) {
     if (p === "library") return json({ tracks: [], playlists: [] });
     if (p === "devices")
       return json({
-        devices: [
-          {
-            id: "AAAAAAAAAAAAAAAAAAAAAA",
-            name: "iPhone",
-            tracks: 8,
-            playlists: 2,
-            last_seen: new Date().toISOString(),
-            current: true,
-          },
-          {
-            id: "BBBBBBBBBBBBBBBBBBBBBB",
+        device: {
+          name: "iPhone",
+          code: "K7M2Q9XD",
+          tracks: 8,
+          playlists: 2,
+          last_seen: new Date().toISOString(),
+        },
+        legacy: { tracks: 42, playlists: 1 },
+      });
+    if (p === "devices/lookup") {
+      const { code } = JSON.parse(route.request().postData() ?? "{}");
+      return code === "ZZZZZZZZ"
+        ? json({ detail: "복구 코드가 맞지 않아요." }, 404)
+        : json({
             name: "iPad",
             tracks: 120,
             playlists: 5,
             last_seen: new Date(Date.now() - 2 * 86400000).toISOString(),
-            current: false,
-          },
-          {
-            id: "legacy",
-            name: "",
-            tracks: 42,
-            playlists: 1,
-            last_seen: null,
-            current: false,
-          },
-        ],
-      });
+          });
+    }
     if (p === "devices/me") return json({ ok: true });
     if (p === "devices/adopt")
-      return json({ id: "BBBBBBBBBBBBBBBBBBBBBB", name: "iPad" });
+      return json({
+        id: "BBBBBBBBBBBBBBBBBBBBBB",
+        name: "iPad",
+        code: "H4N8TW3R",
+      });
     if (p === "health") return json({ ok: true });
     return json({ ok: true });
   });
