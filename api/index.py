@@ -235,7 +235,7 @@ async def search(body:Search,request:Request,token=Depends(auth)):
 # Download queue. Windows PC agent does the YouTube work; Supabase holds the
 # queue (jobs table) and the transient files (transfers bucket).
 BUCKET='transfers'
-JOB_FIELDS='id,video_id,title,artist,duration,thumbnail,status,progress,stage,error,created_at,ready_at,parts,size,source_codec,peaks'
+JOB_FIELDS='id,video_id,title,artist,duration,thumbnail,status,progress,stage,error,created_at,ready_at,parts,size,source_codec,peaks,device_id'
 AGENT_ONLINE=30
 # Cleanup cron: how long each kind of row is kept (processing rows are left to claim_job).
 READY_DAYS=7      # by ready_at: finished on the PC but never received by the phone
@@ -332,20 +332,21 @@ async def agent_seen():
     return rows[0]['last_seen'] if rows else None
 
 @app.post('/api/jobs')
-async def create_job(body:JobIn,token=Depends(auth)):
+async def create_job(body:JobIn,token=Depends(auth),dev=Depends(device)):
     rate('jobs:'+token,60)
     video=canonical_url(body.url).rsplit('=',1)[1]
-    existing=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'video_id':'eq.'+video,'status':'in.(queued,processing,ready)'})
+    existing=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'video_id':'eq.'+video,'status':'in.(queued,processing,ready)','device_id':'eq.'+dev if dev else 'is.null'})
     if existing: return existing[0]
     row={'video_id':video,'title':body.title or 'YouTube '+video,'artist':body.artist,'duration':body.duration,
-         'thumbnail':f'https://i.ytimg.com/vi/{video}/hqdefault.jpg'}   # fixed host: the client's value is ignored
+         'thumbnail':f'https://i.ytimg.com/vi/{video}/hqdefault.jpg','device_id':dev}   # fixed host: the client's value is ignored
     rows=await sb('POST','/rest/v1/jobs',params={'select':JOB_FIELDS},json=row,headers={'Prefer':'return=representation'})
     return rows[0]
 
 @app.get('/api/jobs')
-async def list_jobs(token=Depends(auth)):
+async def list_jobs(token=Depends(auth),dev=Depends(device)):
+    mine={'or':f'(device_id.eq.{dev},device_id.is.null)'} if dev else {'device_id':'is.null'}   # own jobs plus pre-device ones
     async with shared_client():
-        rows=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'status':'in.(queued,processing,ready,failed)','order':'created_at.asc'})
+        rows=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'status':'in.(queued,processing,ready,failed)','order':'created_at.asc',**mine})
         ready=[r for r in rows if r['status']=='ready']
         paths=[p for r in ready for p in [*audio_paths(r['id'],r['parts']),r['id']+'/cover.jpg']]
         urls=await sign_many(paths) if paths else {}
@@ -359,9 +360,15 @@ async def list_jobs(token=Depends(auth)):
         seen=await agent_seen()
         return {'jobs':rows,'agent':{'online':is_online(seen),'last_seen':seen}}
 
+async def own_job(id,dev):
+    # A missing row stays a no-op (idempotent); only another device's row is refused. Pre-device (NULL) rows belong to everyone.
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'device_id','id':'eq.'+id})
+    if rows and rows[0].get('device_id') not in (None,dev): raise HTTPException(404,'다른 기기의 요청이에요.')
+
 @app.post('/api/jobs/{id}/received')
 async def received(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
+    await own_job(id,dev)
     rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec,device_id','id':'eq.'+id,'status':'eq.ready'})
     if rows:
         j=rows[0]
@@ -375,14 +382,16 @@ async def received(id:str,token=Depends(auth),dev=Depends(device)):
     return {'ok':True}
 
 @app.post('/api/jobs/{id}/retry')
-async def retry(id:str,token=Depends(auth)):
+async def retry(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
+    await own_job(id,dev)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.failed'},json={'status':'queued','error':None,'progress':None,'stage':None})
     return {'ok':True}
 
 @app.delete('/api/jobs/{id}')
-async def cancel_job(id:str,token=Depends(auth)):
+async def cancel_job(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
+    await own_job(id,dev)
     await sb('DELETE','/rest/v1/jobs',params={'id':'eq.'+id})
     await remove_files([id])
     return {'ok':True}
@@ -399,8 +408,9 @@ async def touch_agent(request):
     await sb('POST','/rest/v1/agents',json={'id':agent_name(request),'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
 
 async def agent_job(id,status='processing'):
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'id','id':'eq.'+job_id(id),'status':'eq.'+status})
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'id,device_id','id':'eq.'+job_id(id),'status':'eq.'+status})
     if not rows: raise HTTPException(409,'이미 취소되었거나 처리 중이 아닌 작업입니다.')
+    return rows[0]
 
 @app.post('/api/agent/claim')
 async def claim(request:Request,_=Depends(agent)):
@@ -436,9 +446,9 @@ async def agent_progress(request:Request,id:str,body:Progress,_=Depends(agent)):
 
 @app.post('/api/agent/jobs/{id}/complete')
 async def agent_complete(request:Request,id:str,body:Complete,_=Depends(agent)):
-    await agent_job(id);await touch_agent(request)
+    job=await agent_job(id);await touch_agent(request)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'status':'ready','title':body.title,'artist':body.artist,'duration':body.duration,'source_codec':body.source_codec,'peaks':[max(0,min(100,v)) for v in body.peaks] if body.peaks else None,'stage':'전송 대기','progress':100,'ready_at':'now'})
-    await notify({'title':'저장 준비 완료','body':f'{body.title} · Tunely를 열면 보관함에 담아요.','tag':id})
+    await notify({'title':'저장 준비 완료','body':f'{body.title} · Tunely를 열면 보관함에 담아요.','tag':id},job.get('device_id'))
     return {'ok':True}
 
 @app.post('/api/agent/jobs/{id}/requeue')
@@ -453,9 +463,9 @@ async def agent_fail(request:Request,id:str,body:Fail,_=Depends(agent)):
     await agent_job(id);await touch_agent(request)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'status':'failed','error':re.sub(r'\S*\?token=\S+','[URL]',body.error),'stage':None})
     await remove_files([id])
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'title','id':'eq.'+id})
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'title,device_id','id':'eq.'+id})
     title=(rows[0].get('title') if rows else None) or '곡'
-    await notify({'title':'저장 실패','body':f'{title} · 앱에서 다시 시도할 수 있어요.','tag':id})
+    await notify({'title':'저장 실패','body':f'{title} · 앱에서 다시 시도할 수 있어요.','tag':id},rows[0].get('device_id') if rows else None)
     return {'ok':True}
 
 UUID_RE=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
@@ -561,10 +571,10 @@ async def push_key(token=Depends(auth)):
     return {'key':push_ready().public_key()}
 
 @app.post('/api/push/subscribe')
-async def push_subscribe(body:PushSub,token=Depends(auth)):
+async def push_subscribe(body:PushSub,token=Depends(auth),dev=Depends(device)):
     push=push_ready()
     if not push.allowed_endpoint(body.endpoint): raise HTTPException(400,'지원하지 않는 알림 주소입니다.')
-    await sb('POST','/rest/v1/push_subscriptions',json={'endpoint':body.endpoint,'p256dh':body.keys.p256dh,'auth':body.keys.auth},headers={'Prefer':'resolution=merge-duplicates'})
+    await sb('POST','/rest/v1/push_subscriptions',json={'endpoint':body.endpoint,'p256dh':body.keys.p256dh,'auth':body.keys.auth,'device_id':dev},headers={'Prefer':'resolution=merge-duplicates'})
     return {'ok':True}
 
 @app.post('/api/push/unsubscribe')
@@ -573,18 +583,18 @@ async def push_unsubscribe(body:PushEndpoint,token=Depends(auth)):
     return {'ok':True}
 
 @app.post('/api/push/test')
-async def push_test(token=Depends(auth)):
+async def push_test(token=Depends(auth),dev=Depends(device)):
     rate('push:'+token,5)
-    sent=await notify({'title':'Tunely 알림','body':'알림이 잘 도착했어요.','tag':'test'})
+    sent=await notify({'title':'Tunely 알림','body':'알림이 잘 도착했어요.','tag':'test'},dev)
     if not sent: raise HTTPException(404,'알림을 받을 기기가 없습니다. 이 기기에서 알림을 다시 켜 주세요.')
     return {'sent':sent}
 
-async def notify(message):
-    """Send to every subscription; never fails the caller. Expired subscriptions are removed."""
+async def notify(message,device:str|None=None):
+    """Send to the device's subscriptions (every one without a device); never fails the caller. Expired subscriptions are removed."""
     try:
         from backend import push
         if not push.configured(): return 0
-        subs=await sb('GET','/rest/v1/push_subscriptions',params={'select':'endpoint,p256dh,auth'})
+        subs=await sb('GET','/rest/v1/push_subscriptions',params={'select':'endpoint,p256dh,auth',**({'device_id':'eq.'+device} if device else {})})
         subject=os.getenv('APP_ORIGIN') or 'https://tunely-play.vercel.app'
         import httpx
         sent=0

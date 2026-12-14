@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
-from tests.test_api import FakeSupabase, JOB, _attempts
+from tests.test_api import FakeSupabase, JOB, AGENT, _attempts
 from api.index import app, _touched
 D='a'*22
 H={'X-Device-Id':D}
@@ -58,4 +58,69 @@ class DeviceTests(unittest.TestCase):
    for _ in range(3):self.c.get('/api/library',headers=H)
   touch=self.posts(fake,'/rest/v1/devices')
   self.assertEqual(len(touch),1);self.assertEqual(touch[0]['json'],{'id':D,'last_seen':'now'})
+ def gets(self,fake,path):return [c[2] for c in fake.calls if c[:2]==('GET',path)]
+ def test_create_job_sets_device_and_dedupes_per_device(self):
+  fake=FakeSupabase()
+  with patch('api.index.sb',fake):self.assertEqual(self.c.post('/api/jobs',json={'url':'https://youtu.be/QfzmglQwSCk'},headers=H).status_code,200)
+  self.assertEqual(self.posts(fake,'/rest/v1/jobs')[0]['json']['device_id'],D)
+  self.assertEqual(self.gets(fake,'/rest/v1/jobs')[0]['params']['device_id'],'eq.'+D)
+ def test_create_job_without_header_is_legacy(self):
+  fake=FakeSupabase()
+  with patch('api.index.sb',fake):self.assertEqual(self.c.post('/api/jobs',json={'url':'https://youtu.be/QfzmglQwSCk'}).status_code,200)
+  self.assertIsNone(self.posts(fake,'/rest/v1/jobs')[0]['json']['device_id'])
+  self.assertEqual(self.gets(fake,'/rest/v1/jobs')[0]['params']['device_id'],'is.null')
+ def test_same_video_two_devices_two_jobs(self):
+  # Another device's job is filtered out by the dedupe query (empty result), so a new job is created.
+  fake=FakeSupabase(existing=[])
+  with patch('api.index.sb',fake):r=self.c.post('/api/jobs',json={'url':'https://youtu.be/QfzmglQwSCk'},headers={'X-Device-Id':'c'*22})
+  self.assertEqual(r.status_code,200);self.assertEqual(len(self.posts(fake,'/rest/v1/jobs')),1)
+  self.assertEqual(self.gets(fake,'/rest/v1/jobs')[0]['params']['device_id'],'eq.'+'c'*22)
+ def test_list_jobs_filters_own_and_legacy(self):
+  fake=FakeSupabase()
+  with patch('api.index.sb',fake):
+   self.assertEqual(self.c.get('/api/jobs',headers=H).status_code,200)
+   self.assertEqual(self.c.get('/api/jobs').status_code,200)
+  jobs=[g for g in self.gets(fake,'/rest/v1/jobs')]
+  self.assertEqual(jobs[0]['params']['or'],f'(device_id.eq.{D},device_id.is.null)')
+  self.assertEqual(jobs[1]['params']['device_id'],'is.null');self.assertNotIn('or',jobs[1]['params'])
+ def test_other_device_job_404(self):
+  other='b'*22
+  for method,url in (('post',f'/api/jobs/{JOB}/received'),('post',f'/api/jobs/{JOB}/retry'),('delete',f'/api/jobs/{JOB}')):
+   fake=Ready(other)
+   with patch('api.index.sb',fake):
+    self.assertEqual(getattr(self.c,method)(url,headers=H).status_code,404,url)
+    self.assertEqual(getattr(self.c,method)(url).status_code,404,url)   # no header: only NULL jobs
+   self.assertEqual([c for c in fake.calls if c[0] in ('DELETE','PATCH')],[])
+   fake=Ready(None)
+   with patch('api.index.sb',fake):
+    self.assertEqual(getattr(self.c,method)(url,headers=H).status_code,200,url)
+    self.assertEqual(getattr(self.c,method)(url).status_code,200,url)
+ def test_missing_job_stays_idempotent(self):
+  with patch('api.index.sb',FakeSupabase()):
+   self.assertEqual(self.c.delete(f'/api/jobs/{JOB}',headers=H).status_code,200)
+   self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',headers=H).status_code,200)
+ def complete(self,job_device):
+  class Fake(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    r=await super().__call__(method,path,**kw)
+    return [] if path=='/rest/v1/push_subscriptions' else r
+  fake=Fake(existing=[{'id':JOB,'device_id':job_device}])
+  with patch('api.index.sb',fake):
+   self.assertEqual(self.c.post(f'/api/agent/jobs/{JOB}/complete',json={'title':'t','artist':'a','duration':1},headers=AGENT).status_code,200)
+  return self.gets(fake,'/rest/v1/push_subscriptions')
+ def test_notify_targets_job_device(self):
+  subs=self.complete(D);self.assertEqual(len(subs),1);self.assertEqual(subs[0]['params']['device_id'],'eq.'+D)
+  subs=self.complete(None);self.assertEqual(len(subs),1);self.assertNotIn('device_id',subs[0]['params'])
+ def test_subscribe_stores_device(self):
+  keys={'p256dh':'B'+'A'*86,'auth':'A'*22};body={'endpoint':'https://web.push.apple.com/abc','keys':keys}
+  fake=FakeSupabase()
+  with patch('api.index.sb',fake):
+   self.assertEqual(self.c.post('/api/push/subscribe',json=body,headers=H).status_code,200)
+   self.assertEqual(self.c.post('/api/push/subscribe',json=body).status_code,200)
+  posts=self.posts(fake,'/rest/v1/push_subscriptions')
+  self.assertEqual(posts[0]['json']['device_id'],D);self.assertIsNone(posts[1]['json']['device_id'])
+ def test_push_test_targets_this_device(self):
+  fake=FakeSupabase()
+  with patch('api.index.sb',fake):self.c.post('/api/push/test',headers=H)
+  self.assertEqual(self.gets(fake,'/rest/v1/push_subscriptions')[0]['params']['device_id'],'eq.'+D)
 if __name__=='__main__':unittest.main()
