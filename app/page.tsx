@@ -67,6 +67,7 @@ import {
 } from "./lib/librarySort.ts";
 import {
   insertIds,
+  prefetchNextId,
   pickNext,
   restoreQueue,
   restoreRemoved,
@@ -312,6 +313,25 @@ const sameMeta = (a: Meta, b: Meta) =>
     a.art?.size === b.art?.size &&
     a.art?.type === b.art?.type &&
     a.thumbnail === b.thumbnail);
+/** Songs up to this size are prefetched into memory (iOS reads Blob files slowly in the background). */
+const MEM_MAX = 40 * 1024 * 1024;
+/** Copy a stored Blob into memory; undefined when too big or the copy failed (use the original then). */
+async function toMemory(blob: Blob): Promise<Blob | undefined> {
+  if (blob.size > MEM_MAX) return undefined;
+  try {
+    return new Blob([await blob.arrayBuffer()], {
+      type: blob.type || "audio/mp4",
+    });
+  } catch {
+    return undefined;
+  }
+}
+/** Playable audio for `id`, as an in-memory copy when small enough. */
+async function loadPlayable(id: string) {
+  const blob = await trackAudio(id);
+  const mem = await toMemory(blob);
+  return { blob: mem ?? blob, mem: !!mem };
+}
 export default function Home() {
   const [initPhase, setInitPhase] = useState("저장소를 확인하고 있어요"),
     [ready, setReady] = useState(false),
@@ -845,9 +865,23 @@ export default function Home() {
     let alive = true;
     const loadStarted = Date.now();
     loadFailed.current = undefined;
+    // New load: forget the watchdog and the old prefetch plan; take a matching prefetched copy.
+    pfEpoch.current++;
+    clearTimeout(pfTimer.current);
+    stopStall();
+    stallRetries.current = 0;
+    const pf = prefetched.current;
+    prefetched.current = undefined;
+    const hit = pf && pf.id === current.id ? pf.blob : undefined;
+    curMem.current = undefined;
+    pfArmed.current = false;
     plog("load-start", { id: current.id, parts: current.parts || 0 });
-    void trackAudio(current.id)
-      .then((blob) => {
+    if (hit) plog("prefetch-hit", { id: current.id });
+    void (hit
+      ? Promise.resolve({ blob: hit, mem: true })
+      : trackAudio(current.id).then((blob) => ({ blob, mem: false }))
+    )
+      .then(({ blob, mem }) => {
         plog("src-set", {
           id: current.id,
           ms: Date.now() - loadStarted,
@@ -856,6 +890,7 @@ export default function Home() {
         if (!alive) return;
         if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
         blobUrl.current = URL.createObjectURL(blob);
+        curMem.current = mem ? { id: current.id, blob } : undefined;
         a.src = blobUrl.current;
         srcFor.current = current.id;
         a.playbackRate = savedRef.current.speed;
@@ -870,6 +905,154 @@ export default function Home() {
       a.pause();
     };
   }, [current?.id, auth, ready]);
+  // --- Prefetch: keep the next song in memory (one entry) while the current one plays. ---
+  const prefetched = useRef<{ id: string; blob: Blob } | undefined>(undefined);
+  const prefetching = useRef<{ epoch: number; id: string } | undefined>(
+    undefined,
+  );
+  const pfTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const pfEpoch = useRef(0);
+  const pfArmed = useRef(false);
+  // The current song's in-memory copy (if it was small enough); reused by the stall watchdog.
+  const curMem = useRef<{ id: string; blob: Blob } | undefined>(undefined);
+  const nextIdRef = useRef<() => string | undefined>(() => undefined);
+  nextIdRef.current = () => {
+    const ids = queueRef.current.filter((id) => tracks.some((t) => t.id === id));
+    return prefetchNextId(ids, current?.id, repeat);
+  };
+  const runPrefetch = async () => {
+    if (loggingOut.current) return;
+    const id = nextIdRef.current();
+    if (!id) return;
+    const skip = (why: string) => plog("prefetch-skip", { id, why });
+    if (id === current?.id) return skip("current");
+    if (prefetched.current?.id === id) return;
+    const epoch = pfEpoch.current;
+    const busy = prefetching.current;
+    if (busy) {
+      // One read at a time: an identical one is already running, else try again shortly.
+      if (!(busy.epoch === epoch && busy.id === id)) armPrefetch(1000);
+      return;
+    }
+    const m = tracks.find((t) => t.id === id);
+    if (!m) return skip("missing");
+    if (trackSize(m) > MEM_MAX) return skip("too-big");
+    const mine = { epoch, id };
+    prefetching.current = mine;
+    // A read that never settles must not block later prefetches; its late result is dropped.
+    const release = setTimeout(() => {
+      if (prefetching.current === mine) prefetching.current = undefined;
+    }, 20000);
+    const t0 = Date.now();
+    try {
+      const blob = await trackAudio(id);
+      const copy = await toMemory(blob);
+      if (!copy) return skip(blob.size > MEM_MAX ? "too-big" : "copy-failed");
+      if (prefetching.current !== mine) return skip("timeout");
+      if (
+        epoch !== pfEpoch.current ||
+        loggingOut.current ||
+        nextIdRef.current() !== id
+      )
+        return skip("stale");
+      prefetched.current = { id, blob: copy };
+      plog("prefetch", { id, ms: Date.now() - t0, bytes: copy.size });
+    } catch {
+      skip("error");
+    } finally {
+      clearTimeout(release);
+      if (prefetching.current === mine) prefetching.current = undefined;
+    }
+  };
+  const runPrefetchRef = useRef(runPrefetch);
+  runPrefetchRef.current = runPrefetch;
+  const armPrefetch = (delay = 5000) => {
+    clearTimeout(pfTimer.current);
+    pfTimer.current = setTimeout(() => void runPrefetchRef.current(), delay);
+  };
+  // Queue / repeat / song changed: drop a prefetched copy that is no longer the next song.
+  const nextPlanId = (() => {
+    const ids = queue.filter((id) => tracks.some((t) => t.id === id));
+    return prefetchNextId(ids, current?.id, repeat);
+  })();
+  useEffect(() => {
+    if (prefetched.current && prefetched.current.id !== nextPlanId)
+      prefetched.current = undefined;
+    // Already playing this song: look for the new next song soon.
+    if (nextPlanId && loadedId.current === current?.id && playing) armPrefetch(2000);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nextPlanId, current?.id]);
+  useEffect(
+    () => () => {
+      clearTimeout(pfTimer.current);
+      prefetched.current = undefined;
+    },
+    [],
+  );
+  // --- Stall watchdog: autoplay after a track switch that never reaches `playing`. ---
+  const stallTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const stallWatch = useRef(false);
+  const stallRetries = useRef(0);
+  const stopStall = () => {
+    stallWatch.current = false;
+    clearTimeout(stallTimer.current);
+  };
+  const stallRetryRef = useRef<() => void>(() => {});
+  stallRetryRef.current = () => {
+    const a = audio.current;
+    const id = current?.id;
+    if (!a || !id || !stallWatch.current || srcFor.current !== id) return;
+    if (a.paused && !playOnLoad.current) return stopStall();
+    if (stallRetries.current >= 2) {
+      plog("stall-giveup", { id });
+      stopStall();
+      return;
+    }
+    const n = ++stallRetries.current;
+    plog("stall-retry", {
+      id,
+      n,
+      at: Math.round(a.currentTime * 10) / 10,
+      hidden: document.hidden,
+    });
+    const epoch = pfEpoch.current;
+    const mem = curMem.current;
+    armStall(); // re-arm now, so a hanging read still gets another retry/give-up
+    // Retry 1: the stored Blob as is. Retry 2: an in-memory copy, if it is made within 3 s.
+    const source = async () => {
+      if (mem && mem.id === id) return { blob: mem.blob, mem: true };
+      const blob = await trackAudio(id);
+      if (n < 2) return { blob, mem: false };
+      const copy = await Promise.race([
+        toMemory(blob),
+        new Promise<undefined>((r) => setTimeout(() => r(undefined), 3000)),
+      ]);
+      return { blob: copy ?? blob, mem: !!copy };
+    };
+    void source()
+      .then(({ blob, mem: isMem }) => {
+        // Song changed, user paused or it started meanwhile: leave it alone.
+        if (epoch !== pfEpoch.current || !stallWatch.current) return;
+        plog("stall-swap", { id, n, mem: isMem });
+        const old = blobUrl.current;
+        blobUrl.current = URL.createObjectURL(blob);
+        curMem.current = isMem ? { id, blob } : undefined;
+        seekRef.current = Number.isFinite(a.currentTime) ? a.currentTime : 0;
+        playOnLoad.current = true;
+        a.src = blobUrl.current;
+        srcFor.current = id;
+        a.playbackRate = savedRef.current.speed;
+        if (old) URL.revokeObjectURL(old);
+      })
+      .catch(() => {}); // the watchdog was re-armed above
+  };
+  const armStall = () => {
+    if (!stallWatch.current) return;
+    if (audio.current?.paused && !playOnLoad.current) return stopStall();
+    clearTimeout(stallTimer.current);
+    stallTimer.current = setTimeout(() => stallRetryRef.current(), 4000);
+  };
+  useEffect(() => () => clearTimeout(stallTimer.current), []);
   useEffect(() => {
     if (audio.current) audio.current.playbackRate = speed;
   }, [speed]);
@@ -1032,6 +1215,7 @@ export default function Home() {
     const wasTrack = sleepRef.current.mode === "track";
     setSleep(null);
     const a = audio.current;
+    stopStall();
     const loadPending = playOnLoad.current;
     // A song that is still loading must not start by itself after the timer fired.
     playOnLoad.current = false;
@@ -1162,7 +1346,11 @@ export default function Home() {
       play: () => {
         void audio.current?.play().catch(() => {});
       },
-      pause: () => audio.current?.pause(),
+      pause: () => {
+        playOnLoad.current = false;
+        stopStall();
+        audio.current?.pause();
+      },
       previoustrack: () => next(-1),
       nexttrack: () => next(),
       seekto: (d) => {
@@ -2305,7 +2493,11 @@ export default function Home() {
     }
   };
   const togglePlay = () => {
-    if (playing) audio.current?.pause();
+    if (playing) {
+      playOnLoad.current = false;
+      stopStall();
+      audio.current?.pause();
+    }
     else if (
       current &&
       (loadFailed.current === current.id || audio.current?.error)
@@ -3573,13 +3765,19 @@ export default function Home() {
         preload="metadata"
         playsInline
         onPlay={() => setPlaying(true)}
-        onPlaying={() =>
+        onPlaying={() => {
+          stopStall();
+          if (!pfArmed.current) {
+            pfArmed.current = true;
+            armPrefetch();
+          }
           plog("playing", {
             id: current?.id,
             at: Math.round((audio.current?.currentTime || 0) * 10) / 10,
-          })
-        }
+          });
+        }}
         onWaiting={() => {
+          armStall();
           const a = audio.current;
           plog("waiting", {
             id: current?.id,
@@ -3588,6 +3786,7 @@ export default function Home() {
           });
         }}
         onStalled={() => {
+          armStall();
           const a = audio.current;
           plog("stalled", {
             id: current?.id,
@@ -3597,6 +3796,7 @@ export default function Home() {
         }}
         onPause={() => {
           const a = audio.current;
+          stopStall();
           if (a)
             plog("pause", {
               id: current?.id,
@@ -3646,10 +3846,13 @@ export default function Home() {
             dur: Math.round(a.duration * 10) / 10,
             autoplay: playOnLoad.current,
           });
+          if (!playOnLoad.current) stopStall();
           if (playOnLoad.current) {
             playOnLoad.current = false;
             void a.play().catch((e: unknown) => {
               const err = e as { name?: string; message?: string };
+              if (err?.name === "AbortError") return; // a watchdog retry swapped the source
+              stopStall();
               plog("play-rejected", {
                 id: current?.id,
                 name: err?.name,
@@ -3657,6 +3860,8 @@ export default function Home() {
               });
               setNotice("재생 버튼을 눌러 주세요.");
             });
+            stallWatch.current = true; // play() has run: the element is no longer paused
+            armStall();
           }
         }}
         onTimeUpdate={() => {
