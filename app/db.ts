@@ -1,4 +1,5 @@
 import Dexie, { type Table } from "dexie";
+import type { Tint } from "./lib/tint.ts";
 export type Track = {
   id: string;
   title: string;
@@ -42,6 +43,8 @@ export type Meta = {
   codec?: string;
   trim?: { start: number; end: number };
   peaks?: number[];
+  /** Cover colour (app/tint.ts). undefined = not sampled yet, null = tried, no usable colour. */
+  tint?: Tint | null;
   added: number;
 };
 /** `job` ties a chunk to the server job it came from, so chunks of different uploads never mix (older chunks have none). */
