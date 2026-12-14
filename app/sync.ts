@@ -8,6 +8,7 @@
 import { db, toMeta, type Meta } from "./db";
 import { deviceId } from "./device";
 import { initKey } from "./lib/device";
+import { initialMarks, VIDEO } from "./lib/backupInit";
 import {
   bumpSeq,
   decideSync,
@@ -41,8 +42,6 @@ const BATCH_BYTES = 400_000;
 // restored songs get theirs from YouTube, so it never needs its own backup trigger.
 const DIRTY = "tunely-sync-dirty";
 const LAST = "tunely-sync-at";
-// Only YouTube tracks can be restored; files imported in older versions are skipped.
-const VIDEO = /^[A-Za-z0-9_-]{11}$/;
 
 function load(): Dirty {
   try {
@@ -60,6 +59,7 @@ function save(d: Dirty) {
 let poster: ((body: SyncBody) => Promise<unknown>) | undefined;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let flushing = false;
+const idleWaiters: (() => void)[] = [];
 let lastError: number | undefined;
 const listeners = new Set<() => void>();
 
@@ -102,6 +102,12 @@ export function onSyncChange(fn: () => void) {
   listeners.add(fn);
   return () => void listeners.delete(fn);
 }
+/** Resolves when no flush is running (immediately if none is). */
+export function whenIdle(): Promise<void> {
+  return flushing
+    ? new Promise((resolve) => idleWaiters.push(resolve))
+    : Promise.resolve();
+}
 export function syncStatus() {
   const d = load();
   let at = 0;
@@ -125,10 +131,12 @@ export async function initialBackup() {
     return;
   }
   const d = load();
-  for (const t of await db.tracks.toCollection().primaryKeys())
-    if (VIDEO.test(String(t))) d.t[String(t)] = "up";
-  for (const p of await db.playlists.toCollection().primaryKeys())
-    d.p[String(p)] = "up";
+  const marks = initialMarks(
+    (await db.tracks.toCollection().primaryKeys()).map(String),
+    (await db.playlists.toCollection().primaryKeys()).map(String),
+  );
+  Object.assign(d.t, marks.t);
+  Object.assign(d.p, marks.p);
   save(d);
   try {
     localStorage.setItem(init, "1");
@@ -295,6 +303,7 @@ export async function flushLibrary() {
     // Offline or server error: unsent batches stay in the dirty list and are retried later.
   } finally {
     flushing = false;
+    idleWaiters.splice(0).forEach((resolve) => resolve());
     listeners.forEach((fn) => fn());
   }
 }

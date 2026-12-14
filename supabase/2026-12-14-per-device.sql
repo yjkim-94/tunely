@@ -77,3 +77,38 @@ begin
     revoke all on library_device_counts from authenticated;
   end if;
 end $$;
+
+-- 5) 기기 이어받기: 한 트랜잭션에서 끝낸다. 중간에 실패하면 아무것도 바뀌지 않는다.
+-- cur(지금 기기)에 백업이 하나라도 있으면 거절한다(방금 이어받은 백업을 지우지 않도록).
+-- 오류 메시지: has_backup(P0001) · no_target(P0002). 서버가 이 메시지로 409/404를 돌려준다.
+create or replace function adopt_device(cur text, target text) returns text
+language plpgsql security invoker as $$
+declare
+  adopted text;
+begin
+  if exists (select 1 from library_tracks where device_id = cur)
+     or exists (select 1 from library_playlists where device_id = cur) then
+    raise exception 'has_backup' using errcode = 'P0001';
+  end if;
+
+  select name into adopted from devices where id = target for update;
+  if not found then
+    raise exception 'no_target' using errcode = 'P0002';
+  end if;
+
+  update jobs set device_id = target where device_id = cur;
+  update push_subscriptions set device_id = target where device_id = cur;
+  delete from devices where id = cur;
+  update devices set last_seen = now() where id = target;
+  return adopted;
+end $$;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on function adopt_device(text, text) from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on function adopt_device(text, text) from authenticated;
+  end if;
+end $$;
