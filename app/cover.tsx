@@ -54,7 +54,8 @@ export function Cover({
   const src = eff ? url : thumb;
   const onError = (e: React.SyntheticEvent<HTMLImageElement>) => {
     // An error from a URL already revoked (Cover switched Blobs) must not use up the retry.
-    if (eff && e.currentTarget.getAttribute("src") !== url) return;
+    if (eff && e.currentTarget.getAttribute("src") !== urls.get(eff)?.url)
+      return;
     if (!eff) return setBadThumb(track?.thumbnail);
     if (!art || !id || (fresh && fresh.for === art))
       return setFresh({ for: art as Blob, blob: null });

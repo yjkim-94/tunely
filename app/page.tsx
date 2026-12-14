@@ -245,6 +245,7 @@ const SLEEP_OPTIONS: [string, string][] = [
   ["track", "이 곡 끝나면"],
 ];
 const SEARCH_HISTORY_MAX = 10;
+const CUT_TEXT = "연결이 끊겨 받지 못했어요. 잠시 후 다시 시도해요.";
 async function api(
   path: string,
   body?: unknown,
@@ -687,26 +688,44 @@ export default function Home() {
   const jobsAbort = useRef<AbortController | undefined>(undefined);
   const receiveAbort = useRef<AbortController | undefined>(undefined);
   const miscAbort = useRef<AbortController | undefined>(undefined);
-  const jobSignal = useCallback((which: "poll" | "receive" | "misc" = "poll") => {
-    const ref =
-      which === "poll" ? jobsAbort : which === "receive" ? receiveAbort : miscAbort;
-    if (!ref.current || ref.current.signal.aborted)
-      ref.current = new AbortController();
-    const c = new AbortController();
-    const outer = ref.current.signal;
-    const t = setTimeout(() => c.abort(), 12000);
-    const stop = () => c.abort();
-    outer.addEventListener("abort", stop, { once: true });
-    c.signal.addEventListener(
-      "abort",
-      () => {
+  // While the logout request is in flight, new background requests start already aborted.
+  const loggingOut = useRef(false);
+  const jobSignal = useCallback(
+    (which: "poll" | "receive" | "misc" = "poll") => {
+      const ref =
+        which === "poll"
+          ? jobsAbort
+          : which === "receive"
+            ? receiveAbort
+            : miscAbort;
+      if (!ref.current || ref.current.signal.aborted)
+        ref.current = new AbortController();
+      const outer = ref.current.signal;
+      const c = new AbortController();
+      const stop = () => c.abort(new DOMException("aborted", "AbortError"));
+      const t = setTimeout(
+        () => c.abort(new DOMException("timeout", "TimeoutError")),
+        12000,
+      );
+      if (loggingOut.current) {
         clearTimeout(t);
-        outer.removeEventListener("abort", stop);
-      },
-      { once: true },
-    );
-    return { signal: c.signal, done: () => clearTimeout(t) };
-  }, []);
+        const a = new AbortController();
+        a.abort(new DOMException("aborted", "AbortError"));
+        return { signal: a.signal, done: () => {}, cancelled: () => true };
+      }
+      outer.addEventListener("abort", stop, { once: true });
+      return {
+        signal: c.signal,
+        done: () => {
+          clearTimeout(t);
+          outer.removeEventListener("abort", stop);
+        },
+        // Cancelled by logout / effect cleanup (not by the 12 s timeout).
+        cancelled: () => outer.aborted,
+      };
+    },
+    [],
+  );
   const logoutLocal = useCallback(() => {
     setAuth(false);
     audio.current?.pause();
@@ -724,7 +743,9 @@ export default function Home() {
   const failures = useRef(0);
   const stuck = useRef(0);
   // The server slides the cookie; mirror its new expiry. Resolves "401" only when the session is really gone.
-  const refreshSession = useCallback(async (): Promise<"ok" | "401" | "fail"> => {
+  const refreshSession = useCallback(async (): Promise<
+    "ok" | "401" | "fail"
+  > => {
     if (renewing.current) return "fail";
     renewing.current = true;
     try {
@@ -1483,7 +1504,12 @@ export default function Home() {
         });
         mark({
           receiving: false,
-          receiveError: quota ? QUOTA_TEXT : errorText(e),
+          receiveError: quota
+            ? QUOTA_TEXT
+            : e instanceof DOMException &&
+                (e.name === "AbortError" || e.name === "TimeoutError")
+              ? CUT_TEXT
+              : errorText(e),
         });
       } finally {
         receivingRef.current.delete(job.id);
@@ -1749,14 +1775,14 @@ export default function Home() {
       }
     } catch {
       js.done();
-      if (js.signal.aborted && jobsAbort.current?.signal.aborted) return;
+      if (js.cancelled()) return;
       if (++jobFails.current >= 2) {
         setJobsOkAt(jobsOk.current);
         setJobsDown(true);
         setAgentOnline(undefined);
       }
     }
-  }, [receive, setNotice]);
+  }, [receive, setNotice, jobSignal]);
   const activeJobs = jobs.some((j) =>
     ["queued", "processing", "ready"].includes(j.status),
   );
@@ -3396,15 +3422,11 @@ export default function Home() {
                   <button
                     className="secondary"
                     onClick={async () => {
-                      audio.current?.pause();
-                      abort.current?.abort();
-                      searchAbort.current?.abort();
-                      jobsAbort.current?.abort();
-                      receiveAbort.current?.abort();
-                      miscAbort.current?.abort();
+                      loggingOut.current = true;
                       try {
                         await api("auth/logout", {});
                       } catch {
+                        loggingOut.current = false;
                         setNotice(
                           "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
                         );
@@ -3413,8 +3435,12 @@ export default function Home() {
                       audio.current?.pause();
                       abort.current?.abort();
                       searchAbort.current?.abort();
+                      jobsAbort.current?.abort();
+                      receiveAbort.current?.abort();
+                      miscAbort.current?.abort();
                       await setSetting("session-expiry", 0);
                       setAuth(false);
+                      loggingOut.current = false;
                     }}
                   >
                     <LogOut size={15} />
