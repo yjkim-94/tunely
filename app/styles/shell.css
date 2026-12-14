@@ -607,7 +607,7 @@ main {
     color: var(--text);
     font-weight: 700;
   }
-  /* selected tab: a small light-glass pill inside the bar */
+  /* selected tab: a plain tinted pill (no glass) inside the bar */
   .mobile-nav .tab-pill {
     position: absolute;
     inset: 0;

@@ -17,13 +17,16 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
-/** Sample a cover into a tint. Any failure (tainted canvas, broken image, no canvas) gives null. */
-export async function sampleTint(src: Blob | string): Promise<Tint | null> {
+/**
+ * Sample a cover into a tint. `null` = read fine but no usable colour (worth persisting);
+ * `undefined` = the read itself failed (tainted canvas, broken image, no canvas): may be temporary.
+ */
+export async function sampleTint(src: Blob | string): Promise<Tint | null | undefined> {
   try {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = SIZE;
     const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return null;
+    if (!ctx) return undefined;
     if (typeof src === "string") {
       ctx.drawImage(await loadImage(src), 0, 0, SIZE, SIZE);
     } else {
@@ -36,18 +39,18 @@ export async function sampleTint(src: Blob | string): Promise<Tint | null> {
     }
     return pickTint(ctx.getImageData(0, 0, SIZE, SIZE).data);
   } catch {
-    return null;
+    return undefined;
   }
 }
 
 /** One sampling attempt per song per session, so a failing cover never retries on re-render. */
-const attempts = new Map<string, Promise<Tint | null>>();
+const attempts = new Map<string, Promise<Tint | null | undefined>>();
 
 function sampleOnce(track: Pick<Meta, "id" | "art" | "thumbnail">) {
   let p = attempts.get(track.id);
   if (!p) {
     const src = track.art ?? track.thumbnail;
-    p = src ? sampleTint(src) : Promise.resolve(null);
+    p = src ? sampleTint(src) : Promise.resolve(undefined);
     attempts.set(track.id, p);
   }
   return p;
@@ -65,10 +68,10 @@ export function useTint(track?: Pick<Meta, "id" | "art" | "thumbnail" | "tint">)
     let live = true;
     sampleOnce({ id, art, thumbnail }).then((tint) => {
       if (!live) return;
-      setSampled({ id, tint });
-      // A failure with a thumbnail URL (network, CORS) may be temporary: keep it in the session
-      // cache only. Persist `null` only for a Blob source or when pickTint found no usable colour.
-      if (tint || art) db.meta.update(id, { tint }).catch(() => {});
+      setSampled({ id, tint: tint ?? null });
+      // Persist "no usable colour" (null) for any source; a failed read (undefined) may be
+      // temporary and stays in the session cache only.
+      if (tint !== undefined) db.meta.update(id, { tint }).catch(() => {});
     });
     return () => {
       live = false;

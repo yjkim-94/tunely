@@ -1341,7 +1341,7 @@ export default function Home() {
           if (outcome === "added" && art?.size) {
             const id = job.video_id;
             void sampleTint(new Blob([art], { type: "image/jpeg" }))
-              .then((tint) => db.meta.update(id, { tint }))
+              .then((tint) => (tint === undefined ? undefined : db.meta.update(id, { tint })))
               .catch(() => {});
           }
           await refresh();

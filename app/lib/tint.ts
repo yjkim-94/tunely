@@ -97,7 +97,7 @@ export function pickTint(rgba: ArrayLike<number>): Tint | null {
 
   const [h, s, l0] = top.hsl;
   // Text sits on translucent glass over this colour, so keep a margin over the 4.5:1
-  // minimum (DESIGN.md 3.3): 6:1 for --cover-ink, 5:1 for --cover-ink-2.
+  // minimum (DESIGN.md 3.3): 6:1 for --cover-ink, 5.4:1 for --cover-ink-2.
   let l = Math.min(l0, 0.45);
   let bg = toHex(hslToRgb([h, s, l]));
   while (contrast(bg, "#ffffff") < BG_CONTRAST && l > 0) {

@@ -36,6 +36,7 @@
   gap: var(--space-2);
 }
 .play-all {
+  margin-left: auto;
   width: 44px;
   height: 44px;
   border-radius: 50%;

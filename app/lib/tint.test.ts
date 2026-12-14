@@ -39,3 +39,18 @@ test("bg keeps a margin over 4.5:1 so text stays readable through glass", () => 
     assert.ok(contrast(t.bg, t.ink2) >= 5.4, `${hex} ink2`);
   }
 });
+
+test("outlined stamp/badge stays >= 4.5:1 on 94% glass over a white page", () => {
+  const over = (hex: string, k: number) =>
+    "#" +
+    [1, 3, 5]
+      .map((i) => Math.round(parseInt(hex.slice(i, i + 2), 16) * k + 255 * (1 - k)).toString(16).padStart(2, "0"))
+      .join("");
+  for (const hex of ["#22305a", "#fff3b0", "#8ecae6", "#ff5d8f", "#0f3d3e"]) {
+    const t = pickTint(solid(hex))!;
+    const panel = over(t.bg, 0.94);
+    console.log(hex, "bg", t.bg, "opaque ink", contrast(t.bg, t.ink).toFixed(2), "glass ink", contrast(panel, t.ink).toFixed(2), "glass ink2 border", contrast(panel, t.ink2).toFixed(2));
+    assert.ok(contrast(panel, t.ink) >= 4.5, `${hex} ink on glass`);
+    assert.ok(contrast(panel, t.ink2) >= 3, `${hex} border on glass`);
+  }
+});
