@@ -688,10 +688,13 @@ export default function Home() {
     audio.current?.pause();
     abort.current?.abort();
     searchAbort.current?.abort();
-    setNotice("30일 동안 쓰지 않아 다시 로그인이 필요합니다.");
+    void setSetting("session-expiry", 0);
+    setNotice("다시 로그인이 필요합니다.");
   }, [setNotice]);
   const renewing = useRef(false);
   const lastRefresh = useRef(0);
+  const nextTry = useRef(0);
+  const failures = useRef(0);
   // The server slides the cookie; mirror its new expiry. Resolves "401" only when the session is really gone.
   const refreshSession = useCallback(async (): Promise<"ok" | "401" | "fail"> => {
     if (renewing.current) return "fail";
@@ -700,11 +703,17 @@ export default function Home() {
       const res = await api("auth/session");
       const data = await res.json();
       lastRefresh.current = Date.now();
+      failures.current = 0;
+      nextTry.current = Date.now() + 60_000;
       setExpires(data.expires);
       await setSetting("session-expiry", data.expires);
       return "ok";
     } catch (e) {
-      return (e as { status?: number }).status === 401 ? "401" : "fail";
+      if ((e as { status?: number }).status === 401) return "401";
+      failures.current += 1;
+      nextTry.current =
+        Date.now() + (failures.current === 1 ? 60_000 : 300_000);
+      return "fail";
     } finally {
       renewing.current = false;
     }
@@ -715,6 +724,7 @@ export default function Home() {
       const now = Date.now() / 1000;
       if (now < expires - 60) return;
       if (navigator.onLine) {
+        if (Date.now() < nextTry.current) return;
         const r = await refreshSession();
         // Only a real 401 logs out; other failures retry on the next tick.
         if (r === "401") logoutLocal();
@@ -732,7 +742,8 @@ export default function Home() {
       if (
         document.visibilityState !== "visible" ||
         !navigator.onLine ||
-        Date.now() - lastRefresh.current < 3600_000
+        Date.now() - lastRefresh.current < 3600_000 ||
+        Date.now() < nextTry.current
       )
         return;
       void refreshSession().then((r) => {

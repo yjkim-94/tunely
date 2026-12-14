@@ -84,7 +84,8 @@ def auth(request:Request):
     except (ValueError,TypeError): raise HTTPException(401,'다시 로그인해 주세요.')
     # Sliding expiry: at most one renewal a day. The middleware attaches the cookie to whatever response the endpoint returns.
     if int(expiry)-time.time()<TTL-RENEW_AFTER:
-        token=issue_session(); request.state.renewed_session=token
+        request.state.renewed_session=issue_session()
+    # Always the ORIGINAL token: it is the stable rate-limit key even if the client ignores Set-Cookie.
     return token
 
 def canonical_url(value):
@@ -125,7 +126,7 @@ async def protection(request:Request,call_next):
             request._body=b''.join(chunks)
     response=await call_next(request)
     renewed=getattr(request.state,'renewed_session',None)
-    if renewed: response.set_cookie(COOKIE,renewed,**session_cookie_args())
+    if renewed and not any(h.startswith(COOKIE+'=') for h in response.headers.getlist('set-cookie')): response.set_cookie(COOKIE,renewed,**session_cookie_args())
     response.headers['Cache-Control']='no-store'
     response.headers['X-Content-Type-Options']='nosniff'
     return response
@@ -162,7 +163,8 @@ async def login(body:Login,request:Request,response:Response):
     return {'authenticated':True,'expires':int(token.split('.')[0])}
 
 @app.get('/api/auth/session')
-async def session(token=Depends(auth)): return {'authenticated':True,'expires':int(token.split('.')[0])}
+async def session(request:Request,token=Depends(auth)):
+    return {'authenticated':True,'expires':int((getattr(request.state,'renewed_session',None) or token).split('.')[0])}
 
 @app.post('/api/auth/logout')
 async def logout(response:Response):
