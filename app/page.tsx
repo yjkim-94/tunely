@@ -570,6 +570,7 @@ export default function Home() {
           const res = await api("auth/session");
           const data = await res.json();
           setAuth(true);
+          lastRefresh.current = Date.now();
           setExpires(data.expires);
           await setSetting("session-expiry", data.expires);
         } catch {
@@ -682,21 +683,65 @@ export default function Home() {
     const t = setTimeout(() => setNotice(""), notice.action ? 8000 : 6000);
     return () => clearTimeout(t);
   }, [notice, setNotice]);
+  const logoutLocal = useCallback(() => {
+    setAuth(false);
+    audio.current?.pause();
+    abort.current?.abort();
+    searchAbort.current?.abort();
+    setNotice("30일 동안 쓰지 않아 다시 로그인이 필요합니다.");
+  }, [setNotice]);
+  const renewing = useRef(false);
+  const lastRefresh = useRef(0);
+  // The server slides the cookie; mirror its new expiry. Resolves "401" only when the session is really gone.
+  const refreshSession = useCallback(async (): Promise<"ok" | "401" | "fail"> => {
+    if (renewing.current) return "fail";
+    renewing.current = true;
+    try {
+      const res = await api("auth/session");
+      const data = await res.json();
+      lastRefresh.current = Date.now();
+      setExpires(data.expires);
+      await setSetting("session-expiry", data.expires);
+      return "ok";
+    } catch (e) {
+      return (e as { status?: number }).status === 401 ? "401" : "fail";
+    } finally {
+      renewing.current = false;
+    }
+  }, []);
   useEffect(() => {
     if (!auth || !expires) return;
-    const check = () => {
-      if (Date.now() / 1000 >= expires) {
-        setAuth(false);
-        audio.current?.pause();
-        abort.current?.abort();
-        searchAbort.current?.abort();
-        setNotice("30일이 지나 다시 로그인이 필요합니다.");
+    const check = async () => {
+      const now = Date.now() / 1000;
+      if (now < expires - 60) return;
+      if (navigator.onLine) {
+        const r = await refreshSession();
+        // Only a real 401 logs out; other failures retry on the next tick.
+        if (r === "401") logoutLocal();
+        return;
       }
+      if (now >= expires) logoutLocal();
     };
-    check();
-    const t = setInterval(check, 15000);
+    void check();
+    const t = setInterval(() => void check(), 15000);
     return () => clearInterval(t);
-  }, [auth, expires]);
+  }, [auth, expires, refreshSession, logoutLocal]);
+  useEffect(() => {
+    if (!auth) return;
+    const onVisible = () => {
+      if (
+        document.visibilityState !== "visible" ||
+        !navigator.onLine ||
+        Date.now() - lastRefresh.current < 3600_000
+      )
+        return;
+      void refreshSession().then((r) => {
+        if (r === "401") logoutLocal();
+      });
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [auth, refreshSession, logoutLocal]);
   useEffect(() => {
     savedRef.current = {
       id: current?.id,

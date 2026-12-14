@@ -45,6 +45,21 @@ class SecurityTests(unittest.TestCase):
   self.assertEqual(self.c.get('/api/auth/session').status_code,200)
   expiry=self.c.get('/api/auth/session').json()['expires'];self.assertAlmostEqual(expiry-time.time(),30*86400,delta=3)
   self.c.post('/api/auth/logout');self.assertEqual(self.c.get('/api/auth/session').status_code,401)
+ def aged_cookie(self,age):
+  expiry=int(time.time())+30*86400-age;value=f'{expiry}.nonce'
+  self.c.cookies.set('soriham_session',value+'.'+signature(value));return expiry
+ def test_session_renews_when_older_than_a_day(self):
+  old=self.aged_cookie(2*86400)
+  r=self.c.get('/api/auth/session');self.assertEqual(r.status_code,200)
+  self.assertIn('soriham_session=',r.headers['set-cookie']);self.assertIn('HttpOnly',r.headers['set-cookie']);self.assertIn('SameSite=strict',r.headers['set-cookie'])
+  self.assertGreater(r.json()['expires'],old);self.assertAlmostEqual(r.json()['expires']-time.time(),30*86400,delta=3)
+  r2=self.c.get('/api/auth/session');self.assertNotIn('set-cookie',r2.headers);self.assertEqual(r2.json()['expires'],r.json()['expires'])
+ def test_session_not_renewed_when_fresh(self):
+  self.sign_in();r=self.c.get('/api/auth/session');self.assertNotIn('set-cookie',r.headers)
+  self.aged_cookie(3600);r=self.c.get('/api/auth/session');self.assertNotIn('set-cookie',r.headers)
+ def test_renewal_on_other_endpoints_and_logout_not_undone(self):
+  self.aged_cookie(5*86400);r=self.c.get('/api/health');self.assertIn('soriham_session=',r.headers.get('set-cookie',''))
+  self.aged_cookie(5*86400);r=self.c.post('/api/auth/logout');self.assertIn('Max-Age=0',r.headers['set-cookie']);self.assertEqual(r.headers['set-cookie'].count('soriham_session='),1)
  def test_expired_and_tampered(self):
   value=f'{int(time.time())-1}.nonce';self.c.cookies.set('soriham_session',value+'.'+signature(value))
   self.assertEqual(self.c.get('/api/auth/session').status_code,401)
