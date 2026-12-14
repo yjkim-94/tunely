@@ -76,10 +76,13 @@ class DeviceTests(unittest.TestCase):
   self.assertEqual(self.posts(fake,'/rest/v1/library_tracks'),[])
   self.assertEqual(len([c for c in fake.calls if c[:2]==('GET','/rest/v1/jobs')]),1)
   self.assertEqual(self.calls_of(fake,'DELETE','/rest/v1/jobs')[0]['params']['status'],'eq.ready')
- def test_received_legacy_job_backs_up_to_receiver(self):
+ def test_received_legacy_job_refused_for_new_app_and_kept_for_old(self):
   fake=Ready(None)
-  with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',headers=H).status_code,200)
-  self.assertEqual(self.posts(fake,'/rest/v1/library_tracks')[0]['json']['device_id'],D)
+  with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',headers=H).status_code,404)
+  self.assertEqual(self.posts(fake,'/rest/v1/library_tracks'),[]);self.assertEqual(self.calls_of(fake,'DELETE','/rest/v1/jobs'),[])
+  fake=Ready(None)
+  with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received').status_code,200)
+  self.assertEqual(self.posts(fake,'/rest/v1/library_tracks')[0]['json']['device_id'],'legacy')
  def test_touch_failure_does_not_fail_request(self):
   class Down(FakeSupabase):
    async def __call__(self,method,path,**kw):
@@ -120,7 +123,8 @@ class DeviceTests(unittest.TestCase):
    self.assertEqual(self.c.get('/api/jobs',headers=H).status_code,200)
    self.assertEqual(self.c.get('/api/jobs').status_code,200)
   jobs=[g for g in self.gets(fake,'/rest/v1/jobs')]
-  self.assertEqual(jobs[0]['params']['or'],f'(device_id.eq.{D},device_id.is.null)')
+  # A device sees only its own requests; a pre-device (old app) request is never shown to a new app.
+  self.assertEqual(jobs[0]['params']['device_id'],'eq.'+D);self.assertNotIn('or',jobs[0]['params'])
   self.assertEqual(jobs[1]['params']['device_id'],'is.null');self.assertNotIn('or',jobs[1]['params'])
  def test_other_device_job_404(self):
   other='b'*22
@@ -130,10 +134,12 @@ class DeviceTests(unittest.TestCase):
     self.assertEqual(getattr(self.c,method)(url,headers=H).status_code,404,url)
     self.assertEqual(getattr(self.c,method)(url).status_code,404,url)   # no header: only NULL jobs
    self.assertEqual([c for c in fake.calls if c[0] in ('DELETE','PATCH')],[])
-   fake=Ready(None)
+   fake=Ready(None)   # pre-device request: only an app without a device id (old version) may touch it
    with patch('api.index.sb',fake):
-    self.assertEqual(getattr(self.c,method)(url,headers=H).status_code,200,url)
+    self.assertEqual(getattr(self.c,method)(url,headers=H).status_code,404,url)
     self.assertEqual(getattr(self.c,method)(url).status_code,200,url)
+   fake=Ready(D)
+   with patch('api.index.sb',fake):self.assertEqual(getattr(self.c,method)(url,headers=H).status_code,200,url)
  def test_missing_job_stays_idempotent(self):
   with patch('api.index.sb',FakeSupabase()):
    self.assertEqual(self.c.delete(f'/api/jobs/{JOB}',headers=H).status_code,200)
