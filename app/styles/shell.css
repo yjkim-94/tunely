@@ -240,19 +240,6 @@ main {
 .section-heading h1 {
   margin: var(--space-1) 0 var(--space-2);
 }
-.section-heading p {
-  color: var(--text-2);
-  font-size: var(--text-sm);
-}
-/* still used by screens other tasks restyle; removed in the cleanup task */
-.eyebrow {
-  font-size: var(--text-xs);
-  font-weight: 700;
-  color: var(--text-2);
-}
-.title-dot {
-  display: none;
-}
 
 /* ---------- splash & login ---------- */
 .splash {
@@ -424,9 +411,6 @@ main {
   font-size: var(--text-h2);
   line-height: 1.2;
   letter-spacing: -0.02em;
-}
-.full-player .modal-heading .eyebrow {
-  color: var(--ink-soft);
 }
 .dialog label {
   display: block;
@@ -627,24 +611,12 @@ main {
     position: absolute;
     inset: 0;
     border-radius: var(--r-pill);
-    box-shadow: 0 1px 4px rgba(10, 14, 30, 0.16);
-    background: rgba(255, 255, 255, 0.72);
-  }
-  :root[data-theme="night"] .mobile-nav .tab-pill {
-    background: rgba(255, 255, 255, 0.16);
-    box-shadow: none;
+    box-shadow: var(--glass-pill-shadow);
+    background: var(--glass-pill-bg);
   }
   .result-grid,
   .playlist-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-@media (prefers-color-scheme: dark) {
-  @media (max-width: 1049px) {
-    :root[data-theme="auto"] .mobile-nav .tab-pill {
-      background: rgba(255, 255, 255, 0.16);
-      box-shadow: none;
-    }
   }
 }
 

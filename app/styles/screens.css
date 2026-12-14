@@ -129,6 +129,7 @@ small.agent-status {
 .result-card {
   min-width: 0;
   background: var(--surface);
+  border: 1px solid var(--line-color);
   border-radius: var(--r-md);
   overflow: hidden;
   display: flex;
@@ -149,7 +150,7 @@ small.agent-status {
   right: 8px;
   top: 8px;
   background: var(--surface);
-  color: var(--ink-on);
+  color: var(--text-2);
   border: 2px solid var(--text-2);
   width: 24px;
   height: 24px;
@@ -159,6 +160,7 @@ small.agent-status {
   border-radius: 50%;
 }
 .picked .result-check {
+  color: var(--ink-on);
   background: var(--ink);
   border-color: var(--ink);
 }
@@ -470,10 +472,10 @@ progress::-moz-progress-bar {
 .look-options button {
   min-height: 40px;
   padding: 0 var(--space-3);
-  border-radius: var(--radius-pill);
-  border: var(--line);
-  background: var(--paper-2);
-  color: var(--ink);
+  border-radius: var(--r-pill);
+  border: 1px solid var(--line-color);
+  background: var(--surface);
+  color: var(--text-2);
   font-size: var(--text-sm);
   font-weight: 600;
   display: inline-flex;
@@ -482,7 +484,8 @@ progress::-moz-progress-bar {
 }
 .look-options button[aria-pressed="true"] {
   background: var(--ink);
-  color: var(--paper);
+  color: var(--ink-on);
+  border-color: var(--ink);
 }
 /* result and playlist grids: phone 2, tablet 3, desktop 4 columns (DESIGN 5.4) */
 @media (max-width: 1049px) {

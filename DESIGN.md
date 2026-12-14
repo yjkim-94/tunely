@@ -145,6 +145,7 @@ Tunely의 모든 화면은 이 문서를 따릅니다. 사람이든 에이전트
 - 흐림 12px + 채도 190% / 반투명 바탕 / 가장자리 빛(안쪽 그림자) / 윗면 광택 / `--shadow-float`.
 - **굴절**: SVG 필터 `#tunely-refract`(`app/layout.tsx`)를 `backdrop-filter: url()`로 겁니다. Chrome 계열에서만 동작하므로 Safari에서는 꺼집니다(`@supports not (-webkit-hyphens: none)`). Safari에서는 흐림 + 광택 + 가장자리 빛까지가 정상입니다.
 - 유리 위 글자: 밝은 유리 바탕 불투명도 0.6 이상. 커버 색 유리는 `--cover` 86%(미니 플레이어), 어두운 유리 82%(재생 컨트롤 판), 투명 유리 60%(재생 화면 작은 버튼)를 섞습니다. `--cover`가 흰 글자와 4.5:1을 넘도록 계산되어 있어 옅은 커버 위에서도 글자가 읽힙니다. 대비를 보장할 수 없는 조합은 쓰지 않습니다.
+- 선택된 탭 알약(`.tab-pill`): 배경 `--glass-pill-bg`(밝게 `rgba(255,255,255,.72)`, 어둡게 `.16`), 그림자 `--glass-pill-shadow`(밝게 `0 1px 4px rgba(10,14,30,.16)`, 어둡게 없음). `glass.css`에 정의.
 - **투명도 줄이기**(`prefers-reduced-transparency: reduce`): 흐림을 끄고 불투명 면(`--surface` 또는 `--cover`)으로 바꿉니다.
 - 성능: 유리는 고정 위치 요소에만 씁니다. 스크롤되는 목록 안에 유리를 넣지 않습니다.
 
