@@ -268,6 +268,11 @@ async def shared_client():
         try: yield c
         finally: _shared.reset(token)
 
+class SupabaseError(HTTPException):
+    """A Supabase 4xx/5xx. `body` is Supabase's own error text (never sent to the client) so callers can map known errors."""
+    def __init__(self,status,detail,body=''):
+        super().__init__(status,detail);self.body=body
+
 async def sb(method,path,**kw):
     try:
         c=_shared.get()
@@ -279,7 +284,7 @@ async def sb(method,path,**kw):
         raise HTTPException(503,'서버 저장소(Supabase)에 연결할 수 없어요. 잠시 후 다시 시도해 주세요.')
     if r.status_code>=400:
         print('supabase',method,path,r.status_code,r.text[:300],file=sys.stderr,flush=True)
-        raise HTTPException(502,'서버 저장소 요청에 실패했습니다.')
+        raise SupabaseError(502,'서버 저장소 요청에 실패했습니다.',r.text)
     return r.json() if r.content else None
 
 def audio_paths(job_id,parts):
@@ -369,10 +374,11 @@ async def own_job(id,dev):
 @app.post('/api/jobs/{id}/received')
 async def received(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
-    await own_job(id,dev)
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec,device_id','id':'eq.'+id,'status':'eq.ready'})
-    if rows:
-        j=rows[0]
+    # One lookup serves the ownership check and the backup row (status is checked here, not in the query).
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec,device_id,status','id':'eq.'+id})
+    j=rows[0] if rows else None
+    if j and j.get('device_id') not in (None,dev): raise HTTPException(404,'다른 기기의 요청이에요.')
+    if j and j.get('status')=='ready':
         # Text-only library backup; keep an existing row so titles edited on the phone survive a restore.
         await sb('POST','/rest/v1/library_tracks',json={'device_id':backup_key(dev),'video_id':j['video_id'],'title':j['title'],'artist':j['artist'],'duration':j['duration'],'codec':j['source_codec']},
                  headers={'Prefer':'resolution=ignore-duplicates'})
@@ -409,7 +415,7 @@ async def touch_agent(request):
     await sb('POST','/rest/v1/agents',json={'id':agent_name(request),'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
 
 async def agent_job(id,status='processing'):
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'id,device_id','id':'eq.'+job_id(id),'status':'eq.'+status})
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'id,title,device_id','id':'eq.'+job_id(id),'status':'eq.'+status})
     if not rows: raise HTTPException(409,'이미 취소되었거나 처리 중이 아닌 작업입니다.')
     return rows[0]
 
@@ -461,12 +467,10 @@ async def agent_requeue(request:Request,id:str,_=Depends(agent)):
 
 @app.post('/api/agent/jobs/{id}/fail')
 async def agent_fail(request:Request,id:str,body:Fail,_=Depends(agent)):
-    await agent_job(id);await touch_agent(request)
+    job=await agent_job(id);await touch_agent(request)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'status':'failed','error':re.sub(r'\S*\?token=\S+','[URL]',body.error),'stage':None})
     await remove_files([id])
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'title,device_id','id':'eq.'+id})
-    title=(rows[0].get('title') if rows else None) or '곡'
-    await notify({'title':'저장 실패','body':f'{title} · 앱에서 다시 시도할 수 있어요.','tag':id},rows[0].get('device_id') if rows else None)
+    await notify({'title':'저장 실패','body':f'{job.get("title") or "곡"} · 앱에서 다시 시도할 수 있어요.','tag':id},job.get('device_id'))
     return {'ok':True}
 
 UUID_RE=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
@@ -597,17 +601,13 @@ async def adopt_device(body:Adopt,token=Depends(auth),dev=Depends(device)):
     rate('devices:'+token,30)
     own_device(dev)
     if not re.fullmatch(DEVICE_ID,body.target) or body.target==dev: raise HTTPException(400,'잘못된 기기 번호입니다.')
-    found=await sb('GET','/rest/v1/devices',params={'select':'id,name','id':'eq.'+body.target})
-    if not found: raise HTTPException(404,'기기를 찾을 수 없어요.')
-    # Only a fresh install (no backup of its own) may adopt; otherwise a second adopt would wipe the backup just adopted.
-    for t,col in (('library_tracks','video_id'),('library_playlists','id')):
-        if await sb('GET','/rest/v1/'+t,params={'select':col,'device_id':'eq.'+dev,'limit':'1'}): raise HTTPException(409,'이 기기에 이미 백업이 있어요.')
-    for t in ('jobs','push_subscriptions'):
-        await sb('PATCH','/rest/v1/'+t,params={'device_id':'eq.'+dev},json={'device_id':body.target})
-    for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.'+dev})
-    await sb('DELETE','/rest/v1/devices',params={'id':'eq.'+dev})
-    await sb('PATCH','/rest/v1/devices',params={'id':'eq.'+body.target},json={'last_seen':'now'})
-    return {'id':body.target,'name':found[0]['name']}
+    # One database transaction (see adopt_device in supabase/2026-12-14-per-device.sql): a refused adopt changes nothing.
+    try: name=await sb('POST','/rest/v1/rpc/adopt_device',json={'cur':dev,'target':body.target})
+    except SupabaseError as e:
+        if 'has_backup' in e.body: raise HTTPException(409,'이 기기에 이미 백업이 있어요.')
+        if 'no_target' in e.body: raise HTTPException(404,'기기를 찾을 수 없어요.')
+        raise
+    return {'id':body.target,'name':name or ''}
 
 @app.delete('/api/devices/{id}')
 async def delete_device(id:str,token=Depends(auth),dev=Depends(device)):
@@ -641,7 +641,7 @@ async def push_key(token=Depends(auth)):
 async def push_subscribe(body:PushSub,token=Depends(auth),dev=Depends(device)):
     push=push_ready()
     if not push.allowed_endpoint(body.endpoint): raise HTTPException(400,'지원하지 않는 알림 주소입니다.')
-    await sb('POST','/rest/v1/push_subscriptions',json={'endpoint':body.endpoint,'p256dh':body.keys.p256dh,'auth':body.keys.auth,'device_id':dev},headers={'Prefer':'resolution=merge-duplicates'})
+    await sb('POST','/rest/v1/push_subscriptions',json={'endpoint':body.endpoint,'p256dh':body.keys.p256dh,'auth':body.keys.auth,**({'device_id':dev} if dev else {})},headers={'Prefer':'resolution=merge-duplicates'})
     return {'ok':True}
 
 @app.post('/api/push/unsubscribe')

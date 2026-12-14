@@ -43,3 +43,20 @@ export function setDeviceName(name: string): void {
     localStorage.setItem(NAME_KEY, name);
   } catch {}
 }
+
+const ASKED_KEY = "tunely-device-name-asked";
+
+/** Whether the name sheet was already shown and dismissed with "나중에". */
+export function nameAsked(): boolean {
+  try {
+    return localStorage.getItem(ASKED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setNameAsked(): void {
+  try {
+    localStorage.setItem(ASKED_KEY, "1");
+  } catch {}
+}

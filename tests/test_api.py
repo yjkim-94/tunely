@@ -159,7 +159,7 @@ class SecurityTests(unittest.TestCase):
   self.assertIn(('DELETE','/rest/v1/jobs'),[c[:2] for c in fake.calls])
   self.assertEqual(self.c.post('/api/jobs/../x/received',json={}).status_code,404)
  def test_received_backs_up_track_text_only(self):
-  self.sign_in();fake=FakeSupabase(existing=[{'video_id':'QfzmglQwSCk','title':'Song','artist':'A','duration':200,'source_codec':'aac'}])
+  self.sign_in();fake=FakeSupabase(existing=[{'video_id':'QfzmglQwSCk','title':'Song','artist':'A','duration':200,'source_codec':'aac','status':'ready'}])
   with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',json={}).status_code,200)
   ins=[c for c in fake.calls if c[:2]==('POST','/rest/v1/library_tracks')][0]
   self.assertEqual(ins[2]['json'],{'device_id':'legacy','video_id':'QfzmglQwSCk','title':'Song','artist':'A','duration':200,'codec':'aac'})

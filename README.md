@@ -126,7 +126,7 @@ Vercel에서 YouTube 다운로드를 시도하면 봇으로 판단되어 차단�
 
 **Supabase**: 프로젝트를 만들고 `jobs`·`agents` 테이블, `claim_job()` 함수, 비공개 `transfers` 버킷을 둡니다. 모든 테이블에 RLS를 켜고, 서버 키로만 접근합니다. 무료 플랜은 파일당 50MB, Storage 전체 1GB 제한이 있어 조각 크기를 40MB로 정했습니다.
 
-**기기별 보관함**: `supabase/2026-12-14-per-device.sql`을 Supabase SQL 편집기에서 한 번 실행합니다(다시 실행해도 안전). `devices` 표를 만들고, 보관함 백업·대기열·푸시 구독에 `device_id` 열을 더합니다. 기존 백업은 `legacy`로 남습니다.
+**기기별 보관함**: `supabase/2026-12-14-per-device.sql`을 **새 버전을 배포하기 전에** Supabase SQL 편집기에서 실행합니다(다시 실행해도 안전). 이전에 실행했어도 새 버전을 배포하기 전에 한 번 더 실행해 `adopt_device()` 함수를 만들어 두세요. `devices` 표를 만들고, 보관함 백업·대기열·푸시 구독에 `device_id` 열을 더합니다. 기존 백업은 `legacy`로 남습니다.
 
 **Vercel 환경변수**
 

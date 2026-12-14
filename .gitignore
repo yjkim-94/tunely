@@ -13,3 +13,6 @@ tmp/
 cookies.txt
 *.cookies.txt
 out/
+
+# Local agent workflow notes
+.superpowers/

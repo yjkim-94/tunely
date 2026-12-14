@@ -75,6 +75,7 @@ import {
   initialBackup,
   installSyncHooks,
   resetForAdopt,
+  whenIdle,
   onSyncChange,
   setSyncPoster,
   syncStatus,
@@ -86,7 +87,14 @@ import { SeekBar } from "./seekbar";
 import { PlayerControls } from "./controls";
 import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
-import { deviceId, deviceName, setDeviceId, setDeviceName } from "./device";
+import {
+  deviceId,
+  deviceName,
+  nameAsked as nameWasAsked,
+  setDeviceId,
+  setDeviceName,
+  setNameAsked,
+} from "./device";
 import { defaultDeviceName, recentlyActive, shouldAdopt } from "./lib/device";
 import { sampleTint, tintStyle, useTint } from "./tint";
 
@@ -1797,10 +1805,17 @@ export default function Home() {
       document.removeEventListener("visibilitychange", retry);
     };
   }, [auth]);
-  // Ask for the device name once per launch; "나중에" only closes it until the next launch.
+  // Ask for the device name once; "나중에" is remembered (the name can be changed in settings).
   const nameAsked = useRef(false);
   useEffect(() => {
-    if (!auth || !ready || nameAsked.current || deviceName() !== null) return;
+    if (
+      !auth ||
+      !ready ||
+      nameAsked.current ||
+      deviceName() !== null ||
+      nameWasAsked()
+    )
+      return;
     nameAsked.current = true;
     setNameSheet({
       value: defaultDeviceName(navigator.userAgent, navigator.maxTouchPoints),
@@ -1959,6 +1974,7 @@ export default function Home() {
           return;
         }
         setDeviceWarn(null);
+        await whenIdle();
         await flushLibrary();
         const r: { id: string; name: string } = await (
           await api("devices/adopt", { target: src.id })
@@ -4684,7 +4700,10 @@ export default function Home() {
                   className="icon"
                   type="button"
                   aria-label="닫기"
-                  onClick={() => setNameSheet(null)}
+                  onClick={() => {
+                    if (nameSheet.first) setNameAsked();
+                    setNameSheet(null);
+                  }}
                 >
                   <X />
                 </button>
@@ -4716,7 +4735,10 @@ export default function Home() {
                   <button
                     className="text-button"
                     type="button"
-                    onClick={() => setNameSheet(null)}
+                    onClick={() => {
+                      setNameAsked();
+                      setNameSheet(null);
+                    }}
                   >
                     나중에
                   </button>
@@ -4785,6 +4807,12 @@ export default function Home() {
                 ‘{deviceLabel(deviceDelete)}’의 백업을 지울까요? 그 기기 안의
                 음악은 지워지지 않아요.
               </p>
+              {recentlyActive(deviceDelete.last_seen, Date.now()) && (
+                <p>
+                  최근 7일 안에 쓰인 기기예요. 그 기기에서 앱을 다시 열면 백업이
+                  다시 쌓여요.
+                </p>
+              )}
               <button
                 className="primary wide"
                 disabled={restoreBusy || offline}
