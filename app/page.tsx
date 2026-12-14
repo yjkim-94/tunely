@@ -1391,7 +1391,11 @@ export default function Home() {
               if (c.ok) art = await c.blob();
             }
           } catch {}
+          if (loggingOut.current)
+            throw new DOMException("logging out", "AbortError");
           const meta = await metaFor(job.video_id);
+          if (loggingOut.current)
+            throw new DOMException("logging out", "AbortError");
           // Check the chunks and add the song in one transaction: a song is only ever
           // saved with a complete set; incomplete chunks are dropped (no song record yet).
           const outcome = await db.transaction(
