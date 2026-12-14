@@ -31,9 +31,6 @@ import {
   GripVertical,
 } from "./icons";
 import {
-  ACCENTS,
-  FONTS,
-  ICON_SETS,
   THEMES,
   applyLook,
   getLook,
@@ -373,23 +370,6 @@ export default function Home() {
     applyLook(getLook());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-  useEffect(() => {
-    // Font previews in 꾸미기: Google Fonts only sends the glyphs that are used.
-    if (tab !== "settings" || document.getElementById("font-previews")) return;
-    const link = document.createElement("link");
-    link.id = "font-previews";
-    link.rel = "stylesheet";
-    link.href =
-      "https://fonts.googleapis.com/css2?" +
-      FONTS.map((f) => `family=${f[2].replace(/ /g, "+")}:wght@${f[3]}`).join(
-        "&",
-      ) +
-      "&display=swap&text=" +
-      encodeURIComponent(
-        "나의 라이브러리GaeguNanumPenScriptJuaHiMelodyPoorStory",
-      );
-    document.head.appendChild(link);
-  }, [tab]);
   // Titles/artists from the backup win over YouTube's when a track is restored.
   const serverMeta = useRef(new Map<string, LibTrack>());
   const [selected, setSelected] = useState<string[]>([]),
@@ -3046,56 +3026,6 @@ export default function Home() {
                         type="button"
                         aria-pressed={look.theme === id}
                         onClick={() => setLook({ theme: id })}
-                      >
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="look-group" role="group" aria-label="포인트 색">
-                  <b>포인트 색</b>
-                  <div className="look-options">
-                    {ACCENTS.map(([id, label, hex]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.accent === id}
-                        onClick={() => setLook({ accent: id })}
-                      >
-                        <span className="swatch" style={{ background: hex }} />
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="look-group" role="group" aria-label="제목 글꼴">
-                  <b>제목 글꼴</b>
-                  <div className="look-options">
-                    {FONTS.map(([id, label, family, weight]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.font === id}
-                        onClick={() => setLook({ font: id })}
-                        style={{
-                          fontFamily: `"${family}", var(--font-body)`,
-                          fontWeight: weight,
-                        }}
-                      >
-                        <span className="font-sample">{label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="look-group" role="group" aria-label="아이콘">
-                  <b>아이콘</b>
-                  <div className="look-options">
-                    {ICON_SETS.map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.icons === id}
-                        onClick={() => setLook({ icons: id })}
                       >
                         {label}
                       </button>

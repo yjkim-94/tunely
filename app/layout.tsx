@@ -18,7 +18,7 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: "#efe6d3",
+  themeColor: "#f4f4f2",
 };
 export default function RootLayout({
   children,
@@ -29,57 +29,30 @@ export default function RootLayout({
     <html
       lang="ko"
       data-theme={DEFAULT_LOOK.theme}
-      data-accent={DEFAULT_LOOK.accent}
-      data-title-font={DEFAULT_LOOK.font}
-      data-icons={DEFAULT_LOOK.icons}
       suppressHydrationWarning
     >
       <head>
         {/* Applies the saved 꾸미기 settings before the first paint (no flash). */}
         <script dangerouslySetInnerHTML={{ __html: EARLY_LOOK_SCRIPT }} />
-        <link
-          rel="preconnect"
-          href="https://fonts.gstatic.com"
-          crossOrigin=""
-        />
-        <link
-          rel="stylesheet"
-          href="https://cdn.jsdelivr.net/npm/pretendard@1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.css"
-        />
       </head>
       <body>
-        {/* Shared filters for the hand-drawn icon set (DESIGN.md §7). */}
+        {/* Refraction for the liquid-glass surfaces (DESIGN.md, glass.css). */}
         <svg width="0" height="0" style={{ position: "absolute" }} aria-hidden>
           <defs>
-            <filter
-              id="tunely-wob1"
-              x="-10%"
-              y="-10%"
-              width="120%"
-              height="120%"
-            >
+            <filter id="tunely-refract" x="0" y="0" width="100%" height="100%">
               <feTurbulence
                 type="fractalNoise"
-                baseFrequency="0.09"
-                numOctaves={2}
-                seed={4}
-              />
-              <feDisplacementMap in="SourceGraphic" scale={0.9} />
-            </filter>
-            <filter
-              id="tunely-wob2"
-              x="-10%"
-              y="-10%"
-              width="120%"
-              height="120%"
-            >
-              <feTurbulence
-                type="fractalNoise"
-                baseFrequency="0.12"
+                baseFrequency="0.009 0.013"
                 numOctaves={2}
                 seed={11}
               />
-              <feDisplacementMap in="SourceGraphic" scale={1.2} />
+              <feGaussianBlur stdDeviation={3} />
+              <feDisplacementMap
+                in="SourceGraphic"
+                scale={30}
+                xChannelSelector="R"
+                yChannelSelector="G"
+              />
             </filter>
           </defs>
         </svg>
