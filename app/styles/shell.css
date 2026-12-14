@@ -594,7 +594,7 @@ main {
     justify-content: center;
     gap: 2px;
     border-radius: var(--r-pill);
-    color: var(--text-2);
+    color: var(--text);
     font-size: var(--text-xs);
     font-weight: 600;
     position: relative;

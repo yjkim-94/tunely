@@ -1,7 +1,7 @@
 // Cover colour extraction. Pure (no DOM) so it runs under `node --test`.
 // This file computes colours, so it is exempt from the "no colour literals" rule.
 const BG_CONTRAST = 6;
-const INK2_CONTRAST = 5;
+const INK2_CONTRAST = 5.4;
 
 export type Tint = { bg: string; ink: string; ink2: string; accent: string };
 

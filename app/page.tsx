@@ -1892,8 +1892,8 @@ export default function Home() {
   }, [tracks, active, filter, sort, playsSnap]);
   // Dragging only makes sense for the saved playlist order (no filter, no selection).
   const reorderable = !!active && !filter && !selectionMode;
-  // Dragging needs the list; a playlist in its saved order always shows as a list.
-  const gridView = libraryView === "grid" && !reorderable;
+  // An open playlist is always a list (also while selecting or filtering).
+  const gridView = libraryView === "grid" && !active;
   const listReorder = useReorder(
     "list",
     reorderable ? visible.map((t) => t.id) : [],
@@ -2480,22 +2480,24 @@ export default function Home() {
                 />
               </label>
               <div className="lib-controls">
-                <div className="view-chips" role="group" aria-label="보기">
-                  <button
-                    className="chip-button"
-                    aria-pressed={!gridView}
-                    onClick={() => changeView("list")}
-                  >
-                    곡
-                  </button>
-                  <button
-                    className="chip-button"
-                    aria-pressed={gridView}
-                    onClick={() => changeView("grid")}
-                  >
-                    앨범
-                  </button>
-                </div>
+                {!active && (
+                  <div className="view-chips" role="group" aria-label="보기">
+                    <button
+                      className="chip-button"
+                      aria-pressed={!gridView}
+                      onClick={() => changeView("list")}
+                    >
+                      곡
+                    </button>
+                    <button
+                      className="chip-button"
+                      aria-pressed={gridView}
+                      onClick={() => changeView("grid")}
+                    >
+                      앨범
+                    </button>
+                  </div>
+                )}
                 <button
                   className="play-all"
                   aria-label="전체 재생"
@@ -3616,9 +3618,7 @@ export default function Home() {
               }}
             >
               {tab === id && (
-                <span className="tab-pill glass glass-light" aria-hidden="true">
-                  <span className="glass-rim" />
-                </span>
+                <span className="tab-pill" aria-hidden="true" />
               )}
               <I size={22} />
               <span>{label as string}</span>

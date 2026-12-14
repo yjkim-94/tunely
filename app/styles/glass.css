@@ -43,8 +43,8 @@
 
 /* selected-tab pill inside the tab bar (DESIGN.md §6.1) */
 :root {
-  --glass-pill-bg: rgba(255, 255, 255, 0.72);
-  --glass-pill-shadow: 0 1px 4px rgba(10, 14, 30, 0.16);
+  --glass-pill-bg: rgba(21, 21, 21, 0.1);
+  --glass-pill-shadow: inset 0 0 0 1px rgba(21, 21, 21, 0.06);
 }
 :root[data-theme="night"] {
   --glass-pill-bg: rgba(255, 255, 255, 0.16);
@@ -59,23 +59,26 @@
 
 /* light glass: bottom tab bar (light theme). Text --text. */
 .glass-light {
-  background: rgba(250, 250, 248, 0.62);
+  background: rgba(250, 250, 248, 0.8);
   color: var(--text);
 }
 /* cover-colour glass: mini player. Text --cover-ink. --cover is computed at ≥ 6:1 with
    --cover-ink (app/lib/tint.ts); at 94% it stays ≥ 4.5:1 even over a white page or a pale
    cover. Icon-only clear glass is 80% (≥ 3:1). */
 .glass-tint {
+  background: var(--cover);
   background: color-mix(in srgb, var(--cover) 94%, transparent);
   color: var(--cover-ink);
 }
 /* dark glass: full-player control panel. Text --cover-ink. */
 .glass-dark {
+  background: var(--cover);
   background: color-mix(in srgb, var(--cover) 94%, transparent);
   color: var(--cover-ink);
 }
 /* clear glass: small buttons over the cover. Text --cover-ink. */
 .glass-clear {
+  background: var(--cover);
   background: color-mix(in srgb, var(--cover) 80%, transparent);
   color: var(--cover-ink);
 }
@@ -92,7 +95,7 @@
 
 /* dark theme: the light glass turns into dark glass with light text */
 :root[data-theme="night"] .glass-light {
-  background: rgba(30, 30, 33, 0.66);
+  background: rgba(30, 30, 33, 0.8);
   color: var(--text);
 }
 :root[data-theme="night"] .glass > .glass-rim {
@@ -108,7 +111,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root[data-theme="auto"] .glass-light {
-    background: rgba(30, 30, 33, 0.66);
+    background: rgba(30, 30, 33, 0.8);
     color: var(--text);
   }
   :root[data-theme="auto"] .glass > .glass-rim {
@@ -140,7 +143,16 @@
   .glass-clear {
     background: var(--cover);
   }
-  .glass > .glass-rim {
+  .glass > .glass-rim,
+  :root[data-theme="night"] .glass > .glass-rim,
+  :root[data-theme="auto"] .glass > .glass-rim,
+  .glass-tint > .glass-rim,
+  .glass-dark > .glass-rim {
     background: none;
+  }
+  /* selected tab: one step darker than the solid bar */
+  :root .mobile-nav .tab-pill {
+    background: var(--surface-2);
+    box-shadow: none;
   }
 }

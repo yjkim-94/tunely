@@ -66,7 +66,9 @@ export function useTint(track?: Pick<Meta, "id" | "art" | "thumbnail" | "tint">)
     sampleOnce({ id, art, thumbnail }).then((tint) => {
       if (!live) return;
       setSampled({ id, tint });
-      db.meta.update(id, { tint }).catch(() => {});
+      // A failure with a thumbnail URL (network, CORS) may be temporary: keep it in the session
+      // cache only. Persist `null` only for a Blob source or when pickTint found no usable colour.
+      if (tint || art) db.meta.update(id, { tint }).catch(() => {});
     });
     return () => {
       live = false;

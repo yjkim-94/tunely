@@ -36,6 +36,6 @@ test("bg keeps a margin over 4.5:1 so text stays readable through glass", () => 
   for (const hex of ["#22305a", "#fff3b0", "#8ecae6", "#ff5d8f", "#0f3d3e"]) {
     const t = pickTint(solid(hex))!;
     assert.ok(contrast(t.bg, t.ink) >= 6, `${hex} → ${t.bg}`);
-    assert.ok(contrast(t.bg, t.ink2) >= 5, `${hex} ink2`);
+    assert.ok(contrast(t.bg, t.ink2) >= 5.4, `${hex} ink2`);
   }
 });
