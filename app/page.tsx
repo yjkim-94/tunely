@@ -393,6 +393,7 @@ export default function Home() {
       tracks: LibTrack[];
       playlists: LibPlaylist[];
       total: number;
+      device: Device;
     } | null>(null),
     [devices, setDevices] = useState<Device[] | null>(null),
     [devicePicker, setDevicePicker] = useState<Device[] | null>(null),
@@ -1899,30 +1900,10 @@ export default function Home() {
       setRestoreBusy(false);
     }
   }
-  async function chooseDevice(d: Device, warned = false) {
-    if (!warned && !d.current && recentlyActive(d.last_seen, Date.now())) {
-      setDeviceWarn(d);
-      return;
-    }
-    setDeviceWarn(null);
-    setRestoreBusy(true);
-    try {
-      const local = await db.tracks.count();
-      if (shouldAdopt(d.id, deviceId(), local)) {
-        const r: { id: string; name: string } = await (
-          await api("devices/adopt", { target: d.id })
-        ).json();
-        setDeviceId(d.id);
-        setDeviceName(r.name);
-        resetForAdopt();
-      }
-    } catch (e) {
-      setNotice(errorText(e));
-      setRestoreBusy(false);
-      return;
-    }
+  // Choosing a device only reads its backup; adopting its id happens in runRestore.
+  async function chooseDevice(d: Device) {
     setDevicePicker(null);
-    await openRestore(d.id);
+    await openRestore(d);
   }
   async function deleteDevice(d: Device) {
     setRestoreBusy(true);
@@ -1941,12 +1922,12 @@ export default function Home() {
       setRestoreBusy(false);
     }
   }
-  async function openRestore(device: string) {
+  async function openRestore(source: Device) {
     setRestoreBusy(true);
     try {
       await flushLibrary();
       const d: { tracks: LibTrack[]; playlists: LibPlaylist[] } = await (
-        await api("library?device=" + encodeURIComponent(device))
+        await api("library?device=" + encodeURIComponent(source.id))
       ).json();
       d.tracks.forEach((t) => serverMeta.current.set(t.video_id, t));
       const have = new Set(await db.tracks.toCollection().primaryKeys());
@@ -1956,6 +1937,7 @@ export default function Home() {
         tracks: missing,
         playlists: d.playlists.filter((p) => !lists.has(p.id)),
         total: d.tracks.length,
+        device: source,
       });
       setRestorePicks(missing.map((t) => t.video_id));
     } catch (e) {
@@ -1964,10 +1946,28 @@ export default function Home() {
       setRestoreBusy(false);
     }
   }
-  async function runRestore() {
+  async function runRestore(warned = false) {
     if (!restore) return;
     setRestoreBusy(true);
     try {
+      // Adopt the chosen device's id only now, and only for an empty library of a real, other device.
+      const src = restore.device;
+      const local = (await db.tracks.count()) + (await db.playlists.count());
+      if (shouldAdopt(src.id, deviceId(), local)) {
+        if (!warned && recentlyActive(src.last_seen, Date.now())) {
+          setDeviceWarn(src);
+          return;
+        }
+        setDeviceWarn(null);
+        await flushLibrary();
+        const r: { id: string; name: string } = await (
+          await api("devices/adopt", { target: src.id })
+        ).json();
+        setDeviceId(src.id);
+        if (r.name) setDeviceName(r.name);
+        resetForAdopt();
+        void loadDevices().catch(() => {});
+      }
       // Playlists come back right away; their songs appear as each one is received.
       for (const pl of restore.playlists)
         if (!(await db.playlists.get(pl.id)))
@@ -3631,36 +3631,32 @@ export default function Home() {
                     기기마다 보관함 백업이 따로 저장돼요. 앱을 다시 설치하면
                     복구에서 기기를 골라 이어받아요.
                   </p>
-                  <div className="setting-row">
-                    <div>
-                      <b>{deviceName() || "이름 없음"}</b>
-                      <small>이 기기 이름</small>
-                    </div>
-                    <button
-                      className="text-button"
-                      onClick={() =>
-                        setNameSheet({
-                          value:
-                            deviceName() ??
-                            defaultDeviceName(
-                              navigator.userAgent,
-                              navigator.maxTouchPoints,
-                            ),
-                          first: false,
-                        })
-                      }
-                    >
-                      이름 바꾸기
-                    </button>
-                  </div>
                   {devices?.map((d) => (
                     <div className="setting-row" key={d.id}>
                       <div>
-                        <b>{deviceLabel(d)}</b>
+                        <b>
+                          {deviceLabel(d)}
+                          {d.current ? " · 이 기기" : ""}
+                        </b>
                         <small>{deviceDetail(d)}</small>
                       </div>
                       {d.current ? (
-                        <small>이 기기</small>
+                        <button
+                          className="text-button"
+                          onClick={() =>
+                            setNameSheet({
+                              value:
+                                deviceName() ??
+                                defaultDeviceName(
+                                  navigator.userAgent,
+                                  navigator.maxTouchPoints,
+                                ),
+                              first: false,
+                            })
+                          }
+                        >
+                          이름 바꾸기
+                        </button>
                       ) : (
                         <button
                           className="text-button danger"
@@ -4773,41 +4769,6 @@ export default function Home() {
           </div>
         </div>
       )}
-      {deviceWarn && (
-        <div className="modal-backdrop">
-          <div className="dialog-frame">
-            <div
-              className="dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-label="기기 이어받기"
-            >
-              <div className="modal-heading">
-                <h2>{deviceLabel(deviceWarn)}</h2>
-              </div>
-              <p>
-                이 기기가 아직 사용 중일 수 있어요. 이어받으면 두 앱이 같은
-                보관함을 함께 고치게 돼요.
-              </p>
-              <button
-                className="primary wide"
-                disabled={restoreBusy}
-                onClick={() => void chooseDevice(deviceWarn, true)}
-              >
-                그래도 이어받기
-              </button>
-              <div className="dialog-actions">
-                <button
-                  className="text-button"
-                  onClick={() => setDeviceWarn(null)}
-                >
-                  취소
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
       {deviceDelete && (
         <div className="modal-backdrop">
           <div className="dialog-frame">
@@ -4948,6 +4909,41 @@ export default function Home() {
                   ? "재생목록만 복구"
                   : "복구할 항목이 없어요"}
             </button>
+          </div>
+        </div>
+      )}
+      {deviceWarn && (
+        <div className="modal-backdrop">
+          <div className="dialog-frame">
+            <div
+              className="dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="기기 이어받기"
+            >
+              <div className="modal-heading">
+                <h2>{deviceLabel(deviceWarn)}</h2>
+              </div>
+              <p>
+                이 기기가 아직 사용 중일 수 있어요. 이어받으면 두 앱이 같은
+                보관함을 함께 고치게 돼요.
+              </p>
+              <button
+                className="primary wide"
+                disabled={restoreBusy}
+                onClick={() => void runRestore(true)}
+              >
+                그래도 이어받기
+              </button>
+              <div className="dialog-actions">
+                <button
+                  className="text-button"
+                  onClick={() => setDeviceWarn(null)}
+                >
+                  취소
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

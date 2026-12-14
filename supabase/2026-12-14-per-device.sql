@@ -50,3 +50,23 @@ end $$;
 alter table jobs               add column if not exists device_id text;
 alter table push_subscriptions add column if not exists device_id text;
 create index if not exists jobs_device_id_idx on jobs (device_id);
+
+-- 4) 기기별 곡·재생목록 수 (GET /api/devices용). PostgREST 1000행 제한을 피하려고 DB에서 센다.
+-- security_invoker: 보기를 부르는 사람의 권한(RLS)이 기본 표와 똑같이 적용된다.
+create or replace view library_device_counts with (security_invoker = true) as
+select coalesce(t.device_id, p.device_id) as device_id,
+       coalesce(t.n, 0)::int as tracks,
+       coalesce(p.n, 0)::int as playlists
+from (select device_id, count(*) as n from library_tracks group by device_id) t
+full outer join (select device_id, count(*) as n from library_playlists group by device_id) p
+  on p.device_id = t.device_id;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on library_device_counts from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on library_device_counts from authenticated;
+  end if;
+end $$;

@@ -152,7 +152,8 @@ async def device(request:Request):
     if not re.fullmatch(DEVICE_ID,dev): raise HTTPException(400,'잘못된 기기 번호입니다.')
     now=time.monotonic()
     if now-_touched.get(dev,-1e9)>600:
-        await sb('POST','/rest/v1/devices',json={'id':dev,'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
+        try: await sb('POST','/rest/v1/devices',json={'id':dev,'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
+        except Exception: pass  # last_seen is best-effort; the request's own queries report real outages
         if len(_touched)>2048:
             for k in list(_touched):
                 if now-_touched[k]>600: _touched.pop(k,None)
@@ -519,12 +520,20 @@ async def cleanup(request:Request):
 # ---------------------------------------------------------------------------
 # Library backup: titles, artists and playlists only (never audio), so the
 # library can be re-requested after the phone loses its app data.
+PAGE=1000  # Supabase caps one response at max-rows (1000 by default)
+async def sb_pages(path,params):
+    out=[]
+    while True:
+        rows=await sb('GET',path,params={**params,'limit':str(PAGE),'offset':str(len(out))}) or []
+        out+=rows
+        if len(rows)<PAGE: return out
+
 @app.get('/api/library')
 async def library(token=Depends(auth),dev=Depends(device),device:str|None=None):
     if device is not None and device!='legacy' and not re.fullmatch(DEVICE_ID,device): raise HTTPException(400,'잘못된 기기 번호입니다.')
     key='eq.'+(device if device is not None else backup_key(dev))
-    tracks=await sb('GET','/rest/v1/library_tracks',params={'select':'video_id,title,artist,duration,codec,trim_start,trim_end,added_at','device_id':key,'order':'added_at.asc'})
-    playlists=await sb('GET','/rest/v1/library_playlists',params={'select':'id,name,tracks,updated_at','device_id':key,'order':'updated_at.asc'})
+    tracks=await sb_pages('/rest/v1/library_tracks',{'select':'video_id,title,artist,duration,codec,trim_start,trim_end,added_at','device_id':key,'order':'added_at.asc,video_id.asc'})
+    playlists=await sb_pages('/rest/v1/library_playlists',{'select':'id,name,tracks,updated_at','device_id':key,'order':'updated_at.asc,id.asc'})
     return {'tracks':tracks,'playlists':playlists}
 
 def in_list(values):
@@ -564,17 +573,13 @@ def own_device(dev):
     if dev is None: raise HTTPException(400,'기기 번호가 필요합니다.')
     return dev
 
-def counts(rows):
-    n={}
-    for r in rows: n[r['device_id']]=n.get(r['device_id'],0)+1
-    return n
-
 @app.get('/api/devices')
 async def devices(token=Depends(auth),dev=Depends(device)):
     rate('devices:'+token,30)
     rows=await sb('GET','/rest/v1/devices',params={'select':'id,name,last_seen','order':'last_seen.desc'})
-    tracks=counts(await sb('GET','/rest/v1/library_tracks',params={'select':'device_id'}))
-    lists=counts(await sb('GET','/rest/v1/library_playlists',params={'select':'device_id'}))
+    n=await sb('GET','/rest/v1/library_device_counts',params={'select':'device_id,tracks,playlists'}) or []
+    tracks={r['device_id']:r['tracks'] for r in n}
+    lists={r['device_id']:r['playlists'] for r in n}
     out=[{'id':r['id'],'name':r['name'],'tracks':tracks.get(r['id'],0),'playlists':lists.get(r['id'],0),'last_seen':r['last_seen'],'current':r['id']==dev} for r in rows]
     if tracks.get('legacy') or lists.get('legacy'):
         out.append({'id':'legacy','name':'','tracks':tracks.get('legacy',0),'playlists':lists.get('legacy',0),'last_seen':None,'current':False})
@@ -594,6 +599,9 @@ async def adopt_device(body:Adopt,token=Depends(auth),dev=Depends(device)):
     if not re.fullmatch(DEVICE_ID,body.target) or body.target==dev: raise HTTPException(400,'잘못된 기기 번호입니다.')
     found=await sb('GET','/rest/v1/devices',params={'select':'id,name','id':'eq.'+body.target})
     if not found: raise HTTPException(404,'기기를 찾을 수 없어요.')
+    # Only a fresh install (no backup of its own) may adopt; otherwise a second adopt would wipe the backup just adopted.
+    for t,col in (('library_tracks','video_id'),('library_playlists','id')):
+        if await sb('GET','/rest/v1/'+t,params={'select':col,'device_id':'eq.'+dev,'limit':'1'}): raise HTTPException(409,'이 기기에 이미 백업이 있어요.')
     for t in ('jobs','push_subscriptions'):
         await sb('PATCH','/rest/v1/'+t,params={'device_id':'eq.'+dev},json={'device_id':body.target})
     for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.'+dev})

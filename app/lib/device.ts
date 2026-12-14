@@ -30,12 +30,13 @@ export function recentlyActive(lastSeen: string | null, now: number): boolean {
   return Number.isFinite(t) && now - t <= WEEK;
 }
 
+/** Adopt only a real other device, and only while this install has no songs or playlists. */
 export function shouldAdopt(
   target: string,
   current: string,
-  localTracks: number,
+  localItems: number,
 ): boolean {
-  return target !== "legacy" && target !== current && localTracks === 0;
+  return target !== "legacy" && target !== current && localItems === 0;
 }
 
 /** localStorage key marking that the first full backup for this device was queued. */

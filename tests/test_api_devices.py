@@ -2,6 +2,7 @@ import unittest
 from unittest.mock import patch
 from fastapi.testclient import TestClient
 from tests.test_api import FakeSupabase, JOB, AGENT, _attempts
+from fastapi import HTTPException
 from api.index import app, _touched
 D='a'*22
 H={'X-Device-Id':D}
@@ -42,6 +43,22 @@ class DeviceTests(unittest.TestCase):
    gets=[c[2]['params'] for c in fake.calls if c[0]=='GET']
    self.assertEqual(len(gets),2);self.assertTrue(all(p['device_id']=='eq.'+want for p in gets))
   with patch('api.index.sb',FakeSupabase()):self.assertEqual(self.c.get('/api/library?device=bad').status_code,400)
+ def test_library_pages_past_1000_rows(self):
+  class Paged(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    await super().__call__(method,path,**kw)
+    if method=='GET' and path=='/rest/v1/library_tracks':
+     off=int(kw['params']['offset']);n=1000 if off<2000 else 5
+     return [{'video_id':str(off+i)} for i in range(n)]
+    return []
+  fake=Paged()
+  with patch('api.index.sb',fake):r=self.c.get('/api/library',headers=H)
+  self.assertEqual(len(r.json()['tracks']),2005)
+  ps=[c[2]['params'] for c in fake.calls if c[1]=='/rest/v1/library_tracks']
+  self.assertEqual([p['offset'] for p in ps],['0','1000','2000']);self.assertTrue(all(p['limit']=='1000' for p in ps))
+  self.assertEqual(ps[0]['order'],'added_at.asc,video_id.asc')
+  pl=[c[2]['params'] for c in fake.calls if c[1]=='/rest/v1/library_playlists']
+  self.assertEqual(len(pl),1);self.assertEqual(pl[0]['order'],'updated_at.asc,id.asc')
  def test_received_writes_to_receiver(self):
   fake=Ready(D)
   with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',headers=H).status_code,200)
@@ -52,6 +69,17 @@ class DeviceTests(unittest.TestCase):
   fake=Ready(None)
   with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',headers=H).status_code,200)
   self.assertEqual(self.posts(fake,'/rest/v1/library_tracks')[0]['json']['device_id'],D)
+ def test_touch_failure_does_not_fail_request(self):
+  class Down(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    if method=='POST' and path=='/rest/v1/devices':
+     self.calls.append((method,path,kw));raise HTTPException(502,'x')
+    return await super().__call__(method,path,**kw)
+  fake=Down()
+  with patch('api.index.sb',fake):
+   self.assertEqual(self.c.get('/api/library',headers=H).status_code,200)
+   self.assertEqual(self.c.get('/api/library',headers=H).status_code,200)
+  self.assertEqual(len(self.posts(fake,'/rest/v1/devices')),1)
  def test_device_touch_throttled(self):
   fake=FakeSupabase()
   with patch('api.index.sb',fake):
@@ -124,15 +152,18 @@ class DeviceTests(unittest.TestCase):
   with patch('api.index.sb',fake):self.c.post('/api/push/test',headers=H)
   self.assertEqual(self.gets(fake,'/rest/v1/push_subscriptions')[0]['params']['device_id'],'eq.'+D)
 class Devices(FakeSupabase):
- def __init__(self,rows=(),tracks=(),playlists=()):super().__init__();self.rows=list(rows);self.tracks=list(tracks);self.playlists=list(playlists)
+ def __init__(self,rows=(),tracks=(),playlists=(),dev_rows=False):super().__init__();self.dev_rows=dev_rows;self.rows=list(rows);self.tracks=list(tracks);self.playlists=list(playlists)
  async def __call__(self,method,path,**kw):
   r=await super().__call__(method,path,**kw)
   if method=='GET':
    if path=='/rest/v1/devices':
     want=kw.get('params',{}).get('id')
     return [x for x in self.rows if want is None or 'eq.'+x['id']==want]
-   if path=='/rest/v1/library_tracks':return [{'device_id':d} for d in self.tracks]
-   if path=='/rest/v1/library_playlists':return [{'device_id':d} for d in self.playlists]
+   if path=='/rest/v1/library_device_counts':
+    ids=set(self.tracks)|set(self.playlists)
+    return [{'device_id':d,'tracks':self.tracks.count(d),'playlists':self.playlists.count(d)} for d in ids]
+   if path in ('/rest/v1/library_tracks','/rest/v1/library_playlists'):
+    return [{'x':1}] if self.dev_rows and kw.get('params',{}).get('device_id')=='eq.'+D else []
   return r
 class DeviceApiTests(unittest.TestCase):
  setUp=DeviceTests.setUp;posts=DeviceTests.posts
@@ -146,7 +177,8 @@ class DeviceApiTests(unittest.TestCase):
    {'id':D,'name':'iPad','tracks':2,'playlists':1,'last_seen':'t1','current':True},
    {'id':O,'name':'','tracks':1,'playlists':0,'last_seen':'t2','current':False},
    {'id':'legacy','name':'','tracks':1,'playlists':1,'last_seen':None,'current':False}])
-  for t in ('library_tracks','library_playlists'):self.assertEqual(self.calls(fake,'GET','/rest/v1/'+t)[0]['params']['select'],'device_id')
+  self.assertEqual(self.calls(fake,'GET','/rest/v1/library_device_counts')[0]['params']['select'],'device_id,tracks,playlists')
+  self.assertEqual([c for c in fake.calls if c[1] in ('/rest/v1/library_tracks','/rest/v1/library_playlists')],[])
  def test_devices_list_omits_empty_legacy(self):
   fake=Devices([{'id':D,'name':'','last_seen':'t'}],tracks=[D])
   with patch('api.index.sb',fake):r=self.c.get('/api/devices')
@@ -181,12 +213,20 @@ class DeviceApiTests(unittest.TestCase):
   with patch('api.index.sb',fake):r=self.c.post('/api/devices/adopt',json={'target':O},headers=H)
   self.assertEqual(r.status_code,200,r.text);self.assertEqual(r.json(),{'id':O,'name':'옛 기기'})
   ops=[(c[0],c[1]) for c in fake.calls if c[0] in ('PATCH','DELETE')]
+  for t in ('library_tracks','library_playlists'):
+   g=self.calls(fake,'GET','/rest/v1/'+t)[0]['params'];self.assertEqual((g['device_id'],g['limit']),('eq.'+D,'1'))
   self.assertEqual(ops,[('PATCH','/rest/v1/jobs'),('PATCH','/rest/v1/push_subscriptions'),('DELETE','/rest/v1/library_tracks'),('DELETE','/rest/v1/library_playlists'),('DELETE','/rest/v1/devices'),('PATCH','/rest/v1/devices')])
   for t in ('jobs','push_subscriptions'):
    c=self.calls(fake,'PATCH','/rest/v1/'+t)[0];self.assertEqual(c['params'],{'device_id':'eq.'+D});self.assertEqual(c['json'],{'device_id':O})
   for t in ('library_tracks','library_playlists'):self.assertEqual(self.calls(fake,'DELETE','/rest/v1/'+t)[0]['params'],{'device_id':'eq.'+D})
   self.assertEqual(self.calls(fake,'DELETE','/rest/v1/devices')[0]['params'],{'id':'eq.'+D})
   p=self.calls(fake,'PATCH','/rest/v1/devices')[0];self.assertEqual(p['params'],{'id':'eq.'+O});self.assertEqual(p['json'],{'last_seen':'now'})
+ def test_adopt_409_when_current_device_has_backup(self):
+  O='b'*22
+  fake=Devices([{'id':O,'name':'x','last_seen':'t'}],dev_rows=True)
+  with patch('api.index.sb',fake):r=self.c.post('/api/devices/adopt',json={'target':O},headers=H)
+  self.assertEqual(r.status_code,409);self.assertEqual(r.json()['detail'],'이 기기에 이미 백업이 있어요.')
+  self.assertEqual([c for c in fake.calls if c[0] in ('PATCH','DELETE')],[])
  def test_adopt_unknown_404(self):
   fake=Devices()
   with patch('api.index.sb',fake):self.assertEqual(self.c.post('/api/devices/adopt',json={'target':'b'*22},headers=H).status_code,404)
