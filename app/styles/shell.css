@@ -650,3 +650,29 @@ main {
     gap: var(--space-5) var(--space-3);
   }
 }
+
+/* ---------- pull to refresh (DESIGN.md 10.1) ---------- */
+.pull-indicator {
+  position: fixed;
+  top: env(safe-area-inset-top);
+  left: 50%;
+  z-index: 30;
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface);
+  border: 1px solid var(--line-color);
+  border-radius: var(--r-pill);
+  box-shadow: var(--shadow-float);
+  color: var(--text);
+  pointer-events: none;
+  transform: translate(-50%, calc(var(--pull, 0px) - var(--space-12)));
+  transition:
+    transform var(--dur-sheet) var(--ease),
+    opacity var(--dur-state);
+}
+.pull-indicator.dragging {
+  transition: none;
+}

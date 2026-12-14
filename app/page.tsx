@@ -86,6 +86,7 @@ import { Cover } from "./cover";
 import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
 import { SeekBar } from "./seekbar";
+import { PullToRefresh } from "./pull";
 import { PlayerControls } from "./controls";
 import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
@@ -2230,6 +2231,19 @@ export default function Home() {
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [auth, offline, fastPoll, syncJobs]);
+  // Pull-to-refresh: everything that normally waits for a timer or a tab visit, now. Never throws.
+  const pullRefresh = async () => {
+    const online = navigator.onLine && !offline;
+    const work: Promise<unknown>[] = [refresh()];
+    if (online && auth) {
+      work.push(syncJobs(), flushLibrary());
+      if (tab === "settings") work.push(loadDevices());
+    }
+    const bad = (await Promise.allSettled(work)).find(
+      (r) => r.status === "rejected",
+    );
+    if (bad) setNotice(errorText((bad as PromiseRejectedResult).reason));
+  };
   async function enqueue(items: Result[]) {
     const fresh = items.filter(
       (t) =>
@@ -2943,6 +2957,7 @@ export default function Home() {
           <span className="version">Tunely {VERSION}</span>
         </div>
       </aside>
+      <PullToRefresh onRefresh={pullRefresh} />
       <main>
         <header className="topbar">
           <span className="mobile-brand">
