@@ -54,7 +54,7 @@ Vercel에서 YouTube 다운로드를 시도하면 봇으로 판단되어 차단�
 | 검색 워커 | `backend/worker.py` | yt-dlp 검색을 별도 프로세스로 실행 |
 | PC 에이전트 | `agent/` | 대기열 처리, 다운로드·변환·업로드, 터미널 진행률 |
 | 대기열·임시 파일 | Supabase | `jobs`·`agents` 테이블, `claim_job()` 함수, 비공개 `transfers` 버킷 |
-| 보관함 백업 | Supabase · `app/sync.ts` | `library_tracks`·`library_playlists` 테이블, IndexedDB 변경을 감지해 `/api/library/sync`로 전송 |
+| 보관함 백업 | Supabase · `app/sync.ts` | `devices`·`library_tracks`·`library_playlists` 테이블(기기별 `device_id`), IndexedDB 변경을 감지해 `/api/library/sync`로 전송 |
 
 작업 상태는 `queued → processing → ready → (수신 후 삭제)`이며, 실패하면 `failed`가 되고 앱에서 재시도할 수 있습니다. 처리 중 15분 넘게 소식이 없는 작업은 자동으로 `queued`로 돌아갑니다.
 
@@ -125,6 +125,8 @@ Vercel에서 YouTube 다운로드를 시도하면 봇으로 판단되어 차단�
 이 프로젝트는 **Next.js 정적 내보내기 + Python Function 하나**입니다. `vercel.json`에 빌드 명령(`npm run build`), 출력 폴더(`out`), 함수 설정, 매일 도는 정리 Cron(`/api/cron/cleanup`)이 들어 있습니다. 이 Cron은 오래된 작업 외에, 작업 기록이 없는 `transfers` 버킷의 고아 폴더(UUID 이름만)도 지웁니다. 서버는 받지 않은 임시 파일을 합쳐 900MB까지만 받고(초과하면 업로드 요청에 HTTP 507), 보안 헤더(`X-Frame-Options`, `Permissions-Policy`, `Strict-Transport-Security` 등)는 `vercel.json`에서 설정합니다. main 브랜치에 병합하면 Production에 배포됩니다.
 
 **Supabase**: 프로젝트를 만들고 `jobs`·`agents` 테이블, `claim_job()` 함수, 비공개 `transfers` 버킷을 둡니다. 모든 테이블에 RLS를 켜고, 서버 키로만 접근합니다. 무료 플랜은 파일당 50MB, Storage 전체 1GB 제한이 있어 조각 크기를 40MB로 정했습니다.
+
+**기기별 보관함**: `supabase/2026-12-14-per-device.sql`을 Supabase SQL 편집기에서 한 번 실행합니다(다시 실행해도 안전). `devices` 표를 만들고, 보관함 백업·대기열·푸시 구독에 `device_id` 열을 더합니다. 기존 백업은 `legacy`로 남습니다.
 
 **Vercel 환경변수**
 
