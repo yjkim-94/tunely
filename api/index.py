@@ -552,6 +552,65 @@ async def library_sync(body:LibSync,token=Depends(auth),dev=Depends(device)):
     return {'ok':True}
 
 # ---------------------------------------------------------------------------
+# Devices: one library per device. Listing, renaming, deleting and adopting (restore onto another device's library).
+class DeviceName(BaseModel):
+    name:str=Field(min_length=1,max_length=40)
+    @field_validator('name',mode='before')
+    @classmethod
+    def strip(cls,v): return v.strip() if isinstance(v,str) else v
+class Adopt(BaseModel): target:str
+
+def own_device(dev):
+    if dev is None: raise HTTPException(400,'기기 번호가 필요합니다.')
+    return dev
+
+def counts(rows):
+    n={}
+    for r in rows: n[r['device_id']]=n.get(r['device_id'],0)+1
+    return n
+
+@app.get('/api/devices')
+async def devices(token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    rows=await sb('GET','/rest/v1/devices',params={'select':'id,name,last_seen','order':'last_seen.desc'})
+    tracks=counts(await sb('GET','/rest/v1/library_tracks',params={'select':'device_id'}))
+    lists=counts(await sb('GET','/rest/v1/library_playlists',params={'select':'device_id'}))
+    out=[{'id':r['id'],'name':r['name'],'tracks':tracks.get(r['id'],0),'playlists':lists.get(r['id'],0),'last_seen':r['last_seen'],'current':r['id']==dev} for r in rows]
+    if tracks.get('legacy') or lists.get('legacy'):
+        out.append({'id':'legacy','name':'','tracks':tracks.get('legacy',0),'playlists':lists.get('legacy',0),'last_seen':None,'current':False})
+    return {'devices':out}
+
+@app.put('/api/devices/me')
+async def rename_device(body:DeviceName,token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    own_device(dev)
+    await sb('POST','/rest/v1/devices',json={'id':dev,'name':body.name},headers={'Prefer':'resolution=merge-duplicates'})
+    return {'id':dev,'name':body.name}
+
+@app.post('/api/devices/adopt')
+async def adopt_device(body:Adopt,token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    own_device(dev)
+    if not re.fullmatch(DEVICE_ID,body.target) or body.target==dev: raise HTTPException(400,'잘못된 기기 번호입니다.')
+    found=await sb('GET','/rest/v1/devices',params={'select':'id,name','id':'eq.'+body.target})
+    if not found: raise HTTPException(404,'기기를 찾을 수 없어요.')
+    for t in ('jobs','push_subscriptions'):
+        await sb('PATCH','/rest/v1/'+t,params={'device_id':'eq.'+dev},json={'device_id':body.target})
+    for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.'+dev})
+    await sb('DELETE','/rest/v1/devices',params={'id':'eq.'+dev})
+    await sb('PATCH','/rest/v1/devices',params={'id':'eq.'+body.target},json={'last_seen':'now'})
+    return {'id':body.target,'name':found[0]['name']}
+
+@app.delete('/api/devices/{id}')
+async def delete_device(id:str,token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    if id!='legacy' and not re.fullmatch(DEVICE_ID,id): raise HTTPException(400,'잘못된 기기 번호입니다.')
+    if id==dev: raise HTTPException(409,'지금 쓰는 기기는 삭제할 수 없어요.')
+    for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.'+id})
+    await sb('DELETE','/rest/v1/devices',params={'id':'eq.'+id})
+    return {'ok':True}
+
+# ---------------------------------------------------------------------------
 # Web Push: tell the phone a song is ready. Only installed PWAs (iOS 16.4+) can subscribe.
 class PushKeys(BaseModel):
     p256dh:str=Field(min_length=10,max_length=200)
