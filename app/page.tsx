@@ -245,6 +245,7 @@ const SLEEP_OPTIONS: [string, string][] = [
   ["track", "이 곡 끝나면"],
 ];
 const SEARCH_HISTORY_MAX = 10;
+const CUT_TEXT = "연결이 끊겨 받지 못했어요. 잠시 후 다시 시도해요.";
 async function api(
   path: string,
   body?: unknown,
@@ -683,11 +684,57 @@ export default function Home() {
     const t = setTimeout(() => setNotice(""), notice.action ? 8000 : 6000);
     return () => clearTimeout(t);
   }, [notice, setNotice]);
+  // Aborts job polling / receive confirmations, so a late response cannot set a renewed session cookie.
+  const jobsAbort = useRef<AbortController | undefined>(undefined);
+  const receiveAbort = useRef<AbortController | undefined>(undefined);
+  const miscAbort = useRef<AbortController | undefined>(undefined);
+  // While the logout request is in flight, new background requests start already aborted.
+  const loggingOut = useRef(false);
+  const [loggingOutUi, setLoggingOutUi] = useState(false);
+  const jobSignal = useCallback(
+    (which: "poll" | "receive" | "misc" = "poll") => {
+      const ref =
+        which === "poll"
+          ? jobsAbort
+          : which === "receive"
+            ? receiveAbort
+            : miscAbort;
+      if (!ref.current || ref.current.signal.aborted)
+        ref.current = new AbortController();
+      const outer = ref.current.signal;
+      const c = new AbortController();
+      const stop = () => c.abort(new DOMException("aborted", "AbortError"));
+      const t = setTimeout(
+        () => c.abort(new DOMException("timeout", "TimeoutError")),
+        12000,
+      );
+      if (loggingOut.current) {
+        clearTimeout(t);
+        const a = new AbortController();
+        a.abort(new DOMException("aborted", "AbortError"));
+        return { signal: a.signal, done: () => {}, cancelled: () => true };
+      }
+      outer.addEventListener("abort", stop, { once: true });
+      return {
+        signal: c.signal,
+        done: () => {
+          clearTimeout(t);
+          outer.removeEventListener("abort", stop);
+        },
+        // Cancelled by logout / effect cleanup (not by the 12 s timeout).
+        cancelled: () => outer.aborted,
+      };
+    },
+    [],
+  );
   const logoutLocal = useCallback(() => {
     setAuth(false);
     audio.current?.pause();
     abort.current?.abort();
     searchAbort.current?.abort();
+    jobsAbort.current?.abort();
+    receiveAbort.current?.abort();
+    miscAbort.current?.abort();
     void setSetting("session-expiry", 0);
     setNotice("다시 로그인이 필요합니다.");
   }, [setNotice]);
@@ -695,16 +742,28 @@ export default function Home() {
   const lastRefresh = useRef(0);
   const nextTry = useRef(0);
   const failures = useRef(0);
+  const stuck = useRef(0);
   // The server slides the cookie; mirror its new expiry. Resolves "401" only when the session is really gone.
-  const refreshSession = useCallback(async (): Promise<"ok" | "401" | "fail"> => {
-    if (renewing.current) return "fail";
+  const refreshSession = useCallback(async (): Promise<
+    "ok" | "401" | "fail"
+  > => {
+    if (renewing.current || loggingOut.current) return "fail";
     renewing.current = true;
     try {
       const res = await api("auth/session");
       const data = await res.json();
       lastRefresh.current = Date.now();
       failures.current = 0;
-      nextTry.current = Date.now() + 60_000;
+      // A clock far ahead leaves the new expiry still within a minute of "now": back off
+      // 5 min, then 30 min, instead of asking every minute; a healthy expiry resets it.
+      if (data.expires <= Date.now() / 1000 + 60) {
+        stuck.current += 1;
+        nextTry.current =
+          Date.now() + (stuck.current === 1 ? 300_000 : 1_800_000);
+      } else {
+        stuck.current = 0;
+        nextTry.current = Date.now() + 60_000;
+      }
       setExpires(data.expires);
       await setSetting("session-expiry", data.expires);
       return "ok";
@@ -1252,7 +1311,7 @@ export default function Home() {
         return m;
       }
     } catch {}
-    if (!libraryLoaded.current) {
+    if (!libraryLoaded.current && !loggingOut.current) {
       try {
         const d: { tracks: LibTrack[] } = await (await api("library")).json();
         libraryLoaded.current = true;
@@ -1332,7 +1391,11 @@ export default function Home() {
               if (c.ok) art = await c.blob();
             }
           } catch {}
+          if (loggingOut.current)
+            throw new DOMException("logging out", "AbortError");
           const meta = await metaFor(job.video_id);
+          if (loggingOut.current)
+            throw new DOMException("logging out", "AbortError");
           // Check the chunks and add the song in one transaction: a song is only ever
           // saved with a complete set; incomplete chunks are dropped (no song record yet).
           const outcome = await db.transaction(
@@ -1426,7 +1489,12 @@ export default function Home() {
         void updateRestoreMeta((m) => void delete m[job.video_id]).catch(
           () => {},
         );
-        await api(`jobs/${job.id}/received`, {});
+        const rs = jobSignal("receive");
+        try {
+          await api(`jobs/${job.id}/received`, {}, rs.signal);
+        } finally {
+          rs.done();
+        }
         receiveRetry.current.delete(job.id);
         setJobs((old) => old.filter((j) => j.id !== job.id));
         setNotice(`‘${job.title}’을 보관함에 담았어요.`);
@@ -1441,22 +1509,33 @@ export default function Home() {
         });
         mark({
           receiving: false,
-          receiveError: quota ? QUOTA_TEXT : errorText(e),
+          receiveError: quota
+            ? QUOTA_TEXT
+            : e instanceof DOMException &&
+                (e.name === "AbortError" || e.name === "TimeoutError")
+              ? CUT_TEXT
+              : errorText(e),
         });
       } finally {
         receivingRef.current.delete(job.id);
       }
     },
-    [refresh, metaFor, setNotice],
+    [refresh, metaFor, setNotice, jobSignal],
   );
   useEffect(() => {
     if (!auth) return;
-    setPlaylogPoster((events) =>
-      api("debug/playback", {
-        device: navigator.userAgent.slice(0, 280),
-        events,
-      }),
-    );
+    setPlaylogPoster(async (events) => {
+      const s = jobSignal("misc");
+      try {
+        return await api(
+          "debug/playback",
+          { device: navigator.userAgent.slice(0, 280), events },
+          s.signal,
+        );
+      } finally {
+        s.done();
+      }
+    });
     const vis = () => {
       plog(document.hidden ? "hidden" : "visible", {
         id: audio.current && !audio.current.paused ? "playing" : "paused",
@@ -1470,10 +1549,17 @@ export default function Home() {
       document.removeEventListener("visibilitychange", vis);
       clearInterval(timer);
     };
-  }, [auth]);
+  }, [auth, jobSignal]);
   useEffect(() => {
     if (!auth) return;
-    setSyncPoster((body) => api("library/sync", body));
+    setSyncPoster(async (body) => {
+      const s = jobSignal("misc");
+      try {
+        return await api("library/sync", body, s.signal);
+      } finally {
+        s.done();
+      }
+    });
     const update = () => setSyncInfo(syncStatus());
     const off = onSyncChange(update);
     update();
@@ -1622,8 +1708,10 @@ export default function Home() {
   const jobsOk = useRef(0);
   const orphansChecked = useRef(false);
   const syncJobs = useCallback(async () => {
+    const js = jobSignal();
     try {
-      const r = await api("jobs");
+      const r = await api("jobs", undefined, js.signal);
+      js.done();
       const d: { jobs: Job[]; agent: { online: boolean } } = await r.json();
       jobFails.current = 0;
       setJobsDown(false);
@@ -1691,13 +1779,15 @@ export default function Home() {
         await receive(j);
       }
     } catch {
+      js.done();
+      if (js.cancelled()) return;
       if (++jobFails.current >= 2) {
         setJobsOkAt(jobsOk.current);
         setJobsDown(true);
         setAgentOnline(undefined);
       }
     }
-  }, [receive, setNotice]);
+  }, [receive, setNotice, jobSignal]);
   const activeJobs = jobs.some((j) =>
     ["queued", "processing", "ready"].includes(j.status),
   );
@@ -1732,6 +1822,7 @@ export default function Home() {
     document.addEventListener("visibilitychange", onVis);
     return () => {
       clearInterval(timer);
+      jobsAbort.current?.abort();
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [auth, offline, fastPoll, syncJobs]);
@@ -3335,20 +3426,35 @@ export default function Home() {
                   </button>
                   <button
                     className="secondary"
+                    disabled={loggingOutUi}
                     onClick={async () => {
+                      if (loggingOut.current) return;
+                      loggingOut.current = true;
+                      setLoggingOutUi(true);
+                      jobsAbort.current?.abort();
+                      receiveAbort.current?.abort();
+                      miscAbort.current?.abort();
                       try {
-                        await api("auth/logout", {});
-                      } catch {
-                        setNotice(
-                          "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
-                        );
-                        return;
+                        try {
+                          await api("auth/logout", {});
+                        } catch {
+                          setNotice(
+                            "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
+                          );
+                          return;
+                        }
+                        audio.current?.pause();
+                        abort.current?.abort();
+                        searchAbort.current?.abort();
+                        jobsAbort.current?.abort();
+                        receiveAbort.current?.abort();
+                        miscAbort.current?.abort();
+                        setAuth(false);
+                        await setSetting("session-expiry", 0).catch(() => {});
+                      } finally {
+                        loggingOut.current = false;
+                        setLoggingOutUi(false);
                       }
-                      audio.current?.pause();
-                      abort.current?.abort();
-                      searchAbort.current?.abort();
-                      await setSetting("session-expiry", 0);
-                      setAuth(false);
                     }}
                   >
                     <LogOut size={15} />

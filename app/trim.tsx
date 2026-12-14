@@ -184,8 +184,12 @@ export function TrimSheet({
   // Thin playhead between the handles: drag to move the playback position.
   const [scrub, setScrub] = useState<number | null>(null);
   const head = scrub ?? (isCurrent ? position : range.start);
+  // Cleanup of the previous drop's hold; a new drag cancels it so it cannot clear the scrub mid-drag.
+  const holdCancel = useRef<(() => void) | undefined>(undefined);
+  useEffect(() => () => holdCancel.current?.(), []);
   const dragHead = (e: React.PointerEvent) => {
     e.stopPropagation();
+    holdCancel.current?.();
     const el = e.currentTarget as HTMLElement;
     el.setPointerCapture(e.pointerId);
     let last = toSeconds(e.clientX);
@@ -204,13 +208,18 @@ export function TrimSheet({
       // Keep showing the dropped spot until the element has really moved (or a moment passed).
       const a = audio.current;
       if (!a) return setScrub(null);
-      const done = () => {
+      const cancel = () => {
         clearTimeout(t);
         a.removeEventListener("seeked", done);
         a.removeEventListener("loadedmetadata", done);
+        if (holdCancel.current === cancel) holdCancel.current = undefined;
+      };
+      const done = () => {
+        cancel();
         setScrub(null);
       };
       const t = setTimeout(done, 1500);
+      holdCancel.current = cancel;
       a.addEventListener("seeked", done);
       a.addEventListener("loadedmetadata", done);
     };

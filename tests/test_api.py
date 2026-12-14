@@ -65,7 +65,7 @@ class SecurityTests(unittest.TestCase):
   self.c.cookies.set('soriham_session',f'{expiry}.nonce.fake');r=self.c.get('/api/auth/session')
   self.assertEqual(r.status_code,401);self.assertNotIn('set-cookie',r.headers)
   value=f'{expiry}.nonce'
-  with unittest.mock.patch.dict(os.environ,{'APP_PASSWORD_HASH':os.environ['APP_PASSWORD_HASH']+'x'}):
+  with patch.dict(os.environ,{'APP_PASSWORD_HASH':os.environ['APP_PASSWORD_HASH']+'x'}):
    sig=signature(value)
   self.c.cookies.set('soriham_session',value+'.'+sig);r=self.c.get('/api/auth/session')
   self.assertEqual(r.status_code,401);self.assertNotIn('set-cookie',r.headers)
