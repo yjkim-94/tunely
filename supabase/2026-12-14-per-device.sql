@@ -127,3 +127,47 @@ begin
     revoke all on function adopt_device(text, text) from authenticated;
   end if;
 end $$;
+
+-- 5) 기기 복구 코드: 설치를 지우고 다시 깔아도 자기 기기 백업을 찾는 8자 코드 (표시는 XXXX-XXXX).
+-- 헷갈리는 0·O·1·I·L을 뺀 31자. 다시 실행해도 안전하고, 행은 하나도 지우지 않는다.
+create or replace function gen_device_code() returns text
+language plpgsql volatile security invoker as $$
+declare
+  chars constant text := '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+  result text;
+begin
+  loop
+    result := '';
+    for i in 1..8 loop
+      result := result || substr(chars, 1 + floor(random() * length(chars))::int, 1);
+    end loop;
+    exit when not exists (select 1 from devices where code = result);
+  end loop;
+  return result;
+end $$;
+
+-- 먼저 비워 둘 수 있는 칸으로 더하고, 기존 행을 채운 뒤에 기본값·not null·unique를 건다.
+alter table devices add column if not exists code text;
+update devices set code = gen_device_code() where code is null;
+alter table devices alter column code set default gen_device_code();
+alter table devices alter column code set not null;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where contype = 'u' and conrelid = 'public.devices'::regclass and conname = 'devices_code_key'
+  ) then
+    alter table public.devices add constraint devices_code_key unique (code);
+  end if;
+end $$;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on function gen_device_code() from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on function gen_device_code() from authenticated;
+  end if;
+end $$;

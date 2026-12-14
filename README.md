@@ -128,6 +128,15 @@ Vercel에서 YouTube 다운로드를 시도하면 봇으로 판단되어 차단�
 
 **기기별 보관함**: `supabase/2026-12-14-per-device.sql`을 **새 버전을 배포하기 전에** Supabase SQL 편집기에서 실행합니다(다시 실행해도 안전). 이전에 실행했어도 새 버전을 배포하기 전에 한 번 더 실행해 `adopt_device()` 함수를 만들어 두세요. `devices` 표를 만들고, 보관함 백업·대기열·푸시 구독에 `device_id` 열을 더합니다. 기존 백업은 `legacy`로 남습니다.
 
+**기기 복구 코드 되찾기·바꾸기**: 새 버전을 배포하기 전에 같은 SQL 파일(5절)을 다시 실행하면 `devices.code` 열이 생기고 기존 기기에 코드가 채워집니다. 사용자가 코드를 잃어버리면 Supabase 대시보드 Table Editor에서 `devices` 표를 열어 이름이나 `last_seen`으로 기기를 찾고 `code` 값을 읽어 알려 주세요. 새 코드가 필요하면 `code` 칸을 직접 고치면 됩니다. SQL 편집기에서는 다음처럼 합니다.
+
+```sql
+select name, code, last_seen from devices order by last_seen desc;
+update devices set code = gen_device_code() where name = '…';
+```
+
+코드는 헷갈리는 0·O·1·I·L을 뺀 8자입니다. 백업 행은 이 작업으로 바뀌거나 지워지지 않습니다. 정리 Cron은 백업·받을 곡이 없고 30일 넘게 쓰이지 않은 `devices` 행만 지웁니다.
+
 **Vercel 환경변수**
 
 | 이름 | 내용 |

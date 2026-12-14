@@ -497,6 +497,24 @@ async def remove_orphan_folders():
     except Exception as e: print('cleanup: orphan folders not cleaned',type(e).__name__,str(e)[:200],file=sys.stderr,flush=True)
     return removed
 
+DEVICE_IDLE_DAYS=30
+async def remove_idle_devices(cutoff):
+    """Delete devices rows that nothing refers to: no backup rows, no requests, unseen since cutoff. Backup rows are never touched."""
+    removed=0
+    try:
+        stale=[r['id'] for r in await sb('GET','/rest/v1/devices',params={'select':'id','last_seen':'lt.'+cutoff,'limit':str(PAGE)}) or []]
+        for i in range(0,len(stale),50):
+            batch=stale[i:i+50];ids='in.('+','.join(batch)+')'
+            used={r['device_id'] for r in await sb('GET','/rest/v1/library_device_counts',params={'select':'device_id','device_id':ids}) or []}
+            used|={r['device_id'] for r in await sb('GET','/rest/v1/jobs',params={'select':'device_id','device_id':ids}) or []}
+            free=[d for d in batch if d not in used]
+            if not free: continue
+            # last_seen is checked again here: a device that opened the app since the read above stays.
+            gone=await sb('DELETE','/rest/v1/devices',params={'id':'in.('+','.join(free)+')','last_seen':'lt.'+cutoff,'select':'id'},headers={'Prefer':'return=representation'})
+            removed+=len(gone or [])
+    except Exception as e: print('cleanup: devices not cleaned',type(e).__name__,str(e)[:200],file=sys.stderr,flush=True)
+    return removed
+
 @app.get('/api/cron/cleanup')
 async def cleanup(request:Request):
     secret=os.getenv('CRON_SECRET','')
@@ -517,11 +535,12 @@ async def cleanup(request:Request):
             deleted+=len(gone)
             if gone: await remove_files_quietly(gone)
     orphans=await remove_orphan_folders()
+    devices_removed=await remove_idle_devices(before(DEVICE_IDLE_DAYS))
     logs=True
     try: await sb('DELETE','/rest/v1/playback_logs',params={'received_at':'lt.'+before(LOG_DAYS)})
     except HTTPException as e:
         logs=False;print('cleanup: playback_logs not cleaned',e.status_code,file=sys.stderr,flush=True)
-    return {'deleted':deleted,'errors':errors,'logs_cleaned':logs,'orphans_removed':orphans}
+    return {'deleted':deleted,'errors':errors,'logs_cleaned':logs,'orphans_removed':orphans,'devices_removed':devices_removed}
 
 # ---------------------------------------------------------------------------
 # Library backup: titles, artists and playlists only (never audio), so the
@@ -535,9 +554,12 @@ async def sb_pages(path,params):
         if len(rows)<PAGE: return out
 
 @app.get('/api/library')
-async def library(token=Depends(auth),dev=Depends(device),device:str|None=None):
-    if device is not None and device!='legacy' and not re.fullmatch(DEVICE_ID,device): raise HTTPException(400,'잘못된 기기 번호입니다.')
-    key='eq.'+(device if device is not None else backup_key(dev))
+async def library(token=Depends(auth),dev=Depends(device),device:str|None=None,code:str|None=None):
+    # Own library, the pre-device backup, or (with the recovery code) another device's. Another device's number alone opens nothing.
+    if code is not None: key='eq.'+(await device_by_code(token,code))['id']
+    elif device is None: key='eq.'+backup_key(dev)
+    elif device=='legacy' or (dev and device==dev): key='eq.'+device
+    else: raise HTTPException(400,'잘못된 기기 번호입니다.')
     tracks=await sb_pages('/rest/v1/library_tracks',{'select':'video_id,title,artist,duration,codec,trim_start,trim_end,added_at','device_id':key,'order':'added_at.asc,video_id.asc'})
     playlists=await sb_pages('/rest/v1/library_playlists',{'select':'id,name,tracks,updated_at','device_id':key,'order':'updated_at.asc,id.asc'})
     return {'tracks':tracks,'playlists':playlists}
@@ -573,23 +595,49 @@ class DeviceName(BaseModel):
     @field_validator('name',mode='before')
     @classmethod
     def strip(cls,v): return v.strip() if isinstance(v,str) else v
-class Adopt(BaseModel): target:str
+class CodeIn(BaseModel): code:str=Field(max_length=64)
+
+# Recovery code: 8 characters without 0/O/1/I/L; typed input is upper-cased and stripped of '-' and spaces.
+CODE_CHARS='23456789ABCDEFGHJKMNPQRSTUVWXYZ'
+def normalize_code(s:str)->str|None:
+    c=re.sub(r'[-\s]','',s).upper()
+    return c if len(c)==8 and all(ch in CODE_CHARS for ch in c) else None
 
 def own_device(dev):
     if dev is None: raise HTTPException(400,'기기 번호가 필요합니다.')
     return dev
 
+async def device_by_code(token,raw):
+    """The devices row (id,name,last_seen) for a recovery code, or 404. All code guessing shares one throttle."""
+    rate('code:'+token,10)
+    code=normalize_code(raw)
+    rows=await sb('GET','/rest/v1/devices',params={'select':'id,name,last_seen','code':'eq.'+code,'limit':'1'}) if code else None
+    if not rows: raise HTTPException(404,'복구 코드가 맞지 않아요.')
+    return rows[0]
+
+async def backup_counts(ids):
+    n=await sb('GET','/rest/v1/library_device_counts',params={'select':'device_id,tracks,playlists','device_id':'in.('+','.join(ids)+')'}) or []
+    return {r['device_id']:(r['tracks'],r['playlists']) for r in n}
+
 @app.get('/api/devices')
 async def devices(token=Depends(auth),dev=Depends(device)):
+    # Only this device and the pre-device backup; other devices are reachable only by their code.
     rate('devices:'+token,30)
-    rows=await sb('GET','/rest/v1/devices',params={'select':'id,name,last_seen','order':'last_seen.desc'})
-    n=await sb('GET','/rest/v1/library_device_counts',params={'select':'device_id,tracks,playlists'}) or []
-    tracks={r['device_id']:r['tracks'] for r in n}
-    lists={r['device_id']:r['playlists'] for r in n}
-    out=[{'id':r['id'],'name':r['name'],'tracks':tracks.get(r['id'],0),'playlists':lists.get(r['id'],0),'last_seen':r['last_seen'],'current':r['id']==dev} for r in rows]
-    if tracks.get('legacy') or lists.get('legacy'):
-        out.append({'id':'legacy','name':'','tracks':tracks.get('legacy',0),'playlists':lists.get('legacy',0),'last_seen':None,'current':False})
-    return {'devices':out}
+    ids=['legacy']+([dev] if dev else [])
+    counts=await backup_counts(ids)
+    me=None
+    if dev:
+        rows=await sb('GET','/rest/v1/devices',params={'select':'name,code,last_seen','id':'eq.'+dev,'limit':'1'})
+        if rows:
+            t,p=counts.get(dev,(0,0));me={'name':rows[0]['name'],'code':rows[0]['code'],'tracks':t,'playlists':p,'last_seen':rows[0]['last_seen']}
+    t,p=counts.get('legacy',(0,0))
+    return {'device':me,'legacy':{'tracks':t,'playlists':p} if t or p else None}
+
+@app.post('/api/devices/lookup')
+async def lookup_device(body:CodeIn,token=Depends(auth)):
+    row=await device_by_code(token,body.code)
+    t,p=(await backup_counts([row['id']])).get(row['id'],(0,0))
+    return {'name':row['name'],'tracks':t,'playlists':p,'last_seen':row['last_seen']}
 
 @app.put('/api/devices/me')
 async def rename_device(body:DeviceName,token=Depends(auth),dev=Depends(device)):
@@ -599,25 +647,24 @@ async def rename_device(body:DeviceName,token=Depends(auth),dev=Depends(device))
     return {'id':dev,'name':body.name}
 
 @app.post('/api/devices/adopt')
-async def adopt_device(body:Adopt,token=Depends(auth),dev=Depends(device)):
-    rate('devices:'+token,30)
+async def adopt_device(body:CodeIn,token=Depends(auth),dev=Depends(device)):
     own_device(dev)
-    if not re.fullmatch(DEVICE_ID,body.target) or body.target==dev: raise HTTPException(400,'잘못된 기기 번호입니다.')
+    row=await device_by_code(token,body.code)
+    if row['id']==dev: raise HTTPException(400,'지금 쓰는 기기의 코드예요.')
     # One database transaction (see adopt_device in supabase/2026-12-14-per-device.sql): a refused adopt changes nothing.
-    try: name=await sb('POST','/rest/v1/rpc/adopt_device',json={'cur':dev,'target':body.target})
+    try: name=await sb('POST','/rest/v1/rpc/adopt_device',json={'cur':dev,'target':row['id']})
     except SupabaseError as e:
         if 'has_backup' in e.body: raise HTTPException(409,'이 기기에 이미 백업이 있어요.')
         if 'no_target' in e.body: raise HTTPException(404,'기기를 찾을 수 없어요.')
         raise HTTPException(502,'기기를 이어받지 못했어요. 잠시 후 다시 시도해 주세요. 백업은 바뀌지 않았어요.')
-    return {'id':body.target,'name':name or ''}
+    return {'id':row['id'],'name':name or '','code':normalize_code(body.code)}
 
 @app.delete('/api/devices/{id}')
-async def delete_device(id:str,token=Depends(auth),dev=Depends(device)):
+async def delete_device(id:str,token=Depends(auth)):
+    # Only the pre-device backup can be deleted; a device's backup is never deleted through the API.
     rate('devices:'+token,30)
-    if id!='legacy' and not re.fullmatch(DEVICE_ID,id): raise HTTPException(400,'잘못된 기기 번호입니다.')
-    if id==dev: raise HTTPException(409,'지금 쓰는 기기는 삭제할 수 없어요.')
-    for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.'+id})
-    await sb('DELETE','/rest/v1/devices',params={'id':'eq.'+id})
+    if id!='legacy': raise HTTPException(404,'기기를 찾을 수 없어요.')
+    for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.legacy'})
     return {'ok':True}
 
 # ---------------------------------------------------------------------------
