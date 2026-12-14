@@ -429,6 +429,9 @@ progress::-moz-progress-bar {
   display: block;
   font-size: var(--text-xs);
 }
+.settings-card > p + .setting-row {
+  margin-top: var(--space-3);
+}
 .storage-bar {
   margin: var(--space-3) 0 var(--space-2);
 }

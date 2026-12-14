@@ -86,6 +86,7 @@ import { Cover } from "./cover";
 import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
 import { SeekBar } from "./seekbar";
+import { PullToRefresh } from "./pull";
 import { PlayerControls } from "./controls";
 import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
@@ -97,23 +98,45 @@ import {
   setDeviceName,
   setNameAsked,
 } from "./device";
-import { defaultDeviceName, recentlyActive, shouldAdopt } from "./lib/device";
+import {
+  defaultDeviceName,
+  formatCode,
+  normalizeCode,
+  recentlyActive,
+  shouldAdopt,
+  type RestoreKind,
+} from "./lib/device";
 import { sampleTint, tintStyle, useTint } from "./tint";
 
 if (typeof window !== "undefined") installSyncHooks();
-type Device = {
-  id: string;
-  name: string;
+/** This device's backup summary and the pre-device backup, as GET /api/devices returns them. */
+type DeviceList = {
+  device: {
+    name: string;
+    code: string;
+    tracks: number;
+    playlists: number;
+    last_seen: string | null;
+  } | null;
+  legacy: { tracks: number; playlists: number } | null;
+};
+type RestoreSource = {
+  kind: RestoreKind;
+  label: string;
+  /** Normalized recovery code of a device found by code. */
+  code?: string;
+  last_seen: string | null;
+};
+const LEGACY_LABEL = "기기 구분 전 백업";
+const counts = (d: { tracks: number; playlists: number }) =>
+  `곡 ${d.tracks} · 재생목록 ${d.playlists}`;
+const deviceDetail = (d: {
   tracks: number;
   playlists: number;
-  last_seen: string | null;
-  current: boolean;
-};
-const deviceLabel = (d: Pick<Device, "id" | "name">) =>
-  d.id === "legacy" ? "기기 구분 전 백업" : d.name || "이름 없는 기기";
-const deviceDetail = (d: Device) =>
+  last_seen?: string | null;
+}) =>
   [
-    `곡 ${d.tracks} · 재생목록 ${d.playlists}`,
+    counts(d),
     d.last_seen
       ? "마지막 사용 " + new Date(d.last_seen).toLocaleDateString("ko-KR")
       : "",
@@ -403,12 +426,15 @@ export default function Home() {
       tracks: LibTrack[];
       playlists: LibPlaylist[];
       total: number;
-      device: Device;
+      source: RestoreSource;
     } | null>(null),
-    [devices, setDevices] = useState<Device[] | null>(null),
-    [devicePicker, setDevicePicker] = useState<Device[] | null>(null),
-    [deviceWarn, setDeviceWarn] = useState<Device | null>(null),
-    [deviceDelete, setDeviceDelete] = useState<Device | null>(null),
+    [devices, setDevices] = useState<DeviceList | null>(null),
+    [devicePicker, setDevicePicker] = useState<{
+      code: string;
+      error: string;
+    } | null>(null),
+    [deviceWarn, setDeviceWarn] = useState<RestoreSource | null>(null),
+    [legacyDelete, setLegacyDelete] = useState(false),
     [nameSheet, setNameSheet] = useState<{
       value: string;
       first: boolean;
@@ -1886,8 +1912,8 @@ export default function Home() {
       setNotice(errorText(e));
     }
   }
-  async function loadDevices(): Promise<Device[]> {
-    const list: Device[] = (await (await api("devices")).json()).devices;
+  async function loadDevices(): Promise<DeviceList> {
+    const list: DeviceList = await (await api("devices")).json();
     setDevices(list);
     return list;
   }
@@ -1910,28 +1936,65 @@ export default function Home() {
   async function openDevicePicker() {
     setRestoreBusy(true);
     try {
-      setDevicePicker(await loadDevices());
+      await loadDevices();
+      setDevicePicker({ code: "", error: "" });
     } catch (e) {
       setNotice(errorText(e));
     } finally {
       setRestoreBusy(false);
     }
   }
-  // Choosing a device only reads its backup; adopting its id happens in runRestore.
-  async function chooseDevice(d: Device) {
+  // Choosing a source only reads its backup; adopting its id happens in runRestore.
+  async function chooseSource(source: RestoreSource) {
     setDevicePicker(null);
-    await openRestore(d);
+    await openRestore(source);
   }
-  async function deleteDevice(d: Device) {
+  async function findByCode() {
+    if (!devicePicker) return;
+    const code = normalizeCode(devicePicker.code);
+    if (!code) {
+      setDevicePicker({
+        ...devicePicker,
+        error:
+          "복구 코드는 8자예요. 설정의 '기기'에 적어 둔 코드를 확인해 주세요.",
+      });
+      return;
+    }
+    // Your own code is just this device's backup; the server would refuse to adopt it.
+    if (devices?.device?.code === code) {
+      await chooseSource({
+        kind: "self",
+        label: devices.device.name || "이 기기",
+        last_seen: devices.device.last_seen,
+      });
+      return;
+    }
     setRestoreBusy(true);
     try {
-      await api(
-        "devices/" + encodeURIComponent(d.id),
-        undefined,
-        undefined,
-        "DELETE",
-      );
-      setDeviceDelete(null);
+      const r: { name: string; last_seen: string | null } = await (
+        await api("devices/lookup", { code })
+      ).json();
+      setDevicePicker(null);
+      await openRestore({
+        kind: "code",
+        label: r.name || "이름 없는 기기",
+        code,
+        last_seen: r.last_seen,
+      });
+    } catch (e) {
+      const status = (e as { status?: number }).status;
+      if (status === 404 || status === 429)
+        setDevicePicker({ ...devicePicker, error: errorText(e) });
+      else setNotice(errorText(e));
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+  async function deleteLegacy() {
+    setRestoreBusy(true);
+    try {
+      await api("devices/legacy", undefined, undefined, "DELETE");
+      setLegacyDelete(false);
       await loadDevices();
     } catch (e) {
       setNotice(errorText(e));
@@ -1939,12 +2002,26 @@ export default function Home() {
       setRestoreBusy(false);
     }
   }
-  async function openRestore(source: Device) {
+  async function copyCode(code: string) {
+    try {
+      await navigator.clipboard.writeText(formatCode(code));
+      setNotice("복구 코드를 복사했어요.");
+    } catch {
+      setNotice("복사하지 못했어요. 코드를 직접 적어 두세요.");
+    }
+  }
+  async function openRestore(source: RestoreSource) {
     setRestoreBusy(true);
     try {
       await flushLibrary();
       const d: { tracks: LibTrack[]; playlists: LibPlaylist[] } = await (
-        await api("library?device=" + encodeURIComponent(source.id))
+        await api(
+          source.kind === "legacy"
+            ? "library?device=legacy"
+            : source.kind === "code"
+              ? "library?code=" + encodeURIComponent(source.code ?? "")
+              : "library",
+        )
       ).json();
       d.tracks.forEach((t) => serverMeta.current.set(t.video_id, t));
       const have = new Set(await db.tracks.toCollection().primaryKeys());
@@ -1954,7 +2031,7 @@ export default function Home() {
         tracks: missing,
         playlists: d.playlists.filter((p) => !lists.has(p.id)),
         total: d.tracks.length,
-        device: source,
+        source,
       });
       setRestorePicks(missing.map((t) => t.video_id));
     } catch (e) {
@@ -1967,10 +2044,10 @@ export default function Home() {
     if (!restore) return;
     setRestoreBusy(true);
     try {
-      // Adopt the chosen device's id only now, and only for an empty library of a real, other device.
-      const src = restore.device;
+      // Adopt the device found by code only now, and only while this library is empty.
+      const src = restore.source;
       const local = (await db.tracks.count()) + (await db.playlists.count());
-      if (shouldAdopt(src.id, deviceId(), local)) {
+      if (shouldAdopt(src.kind, local)) {
         if (!warned && recentlyActive(src.last_seen, Date.now())) {
           setDeviceWarn(src);
           return;
@@ -1980,11 +2057,22 @@ export default function Home() {
         pauseSync();
         try {
           await whenIdle();
-          const r: { id: string; name: string } = await (
-            await api("devices/adopt", { target: src.id })
+          const r: { id: string; name: string; code: string } = await (
+            await api("devices/adopt", { code: src.code })
           ).json();
-          setDeviceId(src.id);
-          if (r.name) setDeviceName(r.name);
+          setDeviceId(r.id);
+          setDeviceName(r.name);
+          // The old device row (and its code) is gone: show the adopted one at once, whatever the reload below does.
+          setDevices((d) => ({
+            legacy: d?.legacy ?? null,
+            device: {
+              name: r.name,
+              code: r.code,
+              tracks: 0,
+              playlists: 0,
+              last_seen: new Date().toISOString(),
+            },
+          }));
           resetForAdopt();
         } finally {
           resumeSync();
@@ -2158,6 +2246,19 @@ export default function Home() {
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [auth, offline, fastPoll, syncJobs]);
+  // Pull-to-refresh: everything that normally waits for a timer or a tab visit, now. Never throws.
+  const pullRefresh = async () => {
+    const online = navigator.onLine && !offline;
+    const work: Promise<unknown>[] = [refresh()];
+    if (online && auth) {
+      work.push(syncJobs(), flushLibrary());
+      if (tab === "settings") work.push(loadDevices());
+    }
+    const bad = (await Promise.allSettled(work)).find(
+      (r) => r.status === "rejected",
+    );
+    if (bad) setNotice(errorText((bad as PromiseRejectedResult).reason));
+  };
   async function enqueue(items: Result[]) {
     const fresh = items.filter(
       (t) =>
@@ -2871,6 +2972,7 @@ export default function Home() {
           <span className="version">Tunely {VERSION}</span>
         </div>
       </aside>
+      <PullToRefresh onRefresh={pullRefresh} />
       <main>
         <header className="topbar">
           <span className="mobile-brand">
@@ -3651,19 +3753,27 @@ export default function Home() {
                 <div className="settings-card">
                   <h3>기기</h3>
                   <p>
-                    기기마다 보관함 백업이 따로 저장돼요. 앱을 다시 설치하면
-                    복구에서 기기를 골라 이어받아요.
+                    앱을 지우기 전에 복구 코드를 메모해 두세요. 다시 설치한 뒤
+                    이 코드로 보관함을 찾아요.
                   </p>
-                  {devices?.map((d) => (
-                    <div className="setting-row" key={d.id}>
-                      <div>
-                        <b>
-                          {deviceLabel(d)}
-                          {d.current ? " · 이 기기" : ""}
-                        </b>
-                        <small>{deviceDetail(d)}</small>
+                  {devices?.device && (
+                    <>
+                      <div className="setting-row">
+                        <div>
+                          <b>{devices.device.name || "이 기기"}</b>
+                          <small>
+                            복구 코드 {formatCode(devices.device.code)}
+                          </small>
+                          <small>{deviceDetail(devices.device)}</small>
+                        </div>
                       </div>
-                      {d.current ? (
+                      <div className="setting-actions">
+                        <button
+                          className="text-button"
+                          onClick={() => void copyCode(devices.device!.code)}
+                        >
+                          코드 복사
+                        </button>
                         <button
                           className="text-button"
                           onClick={() =>
@@ -3680,17 +3790,30 @@ export default function Home() {
                         >
                           이름 바꾸기
                         </button>
-                      ) : (
-                        <button
-                          className="text-button danger"
-                          disabled={offline}
-                          onClick={() => setDeviceDelete(d)}
-                        >
-                          백업 지우기
-                        </button>
-                      )}
+                      </div>
+                    </>
+                  )}
+                  {devices && !devices.device && (
+                    <small>
+                      복구 코드를 불러오지 못했어요. 화면을 당겨 다시
+                      불러오세요.
+                    </small>
+                  )}
+                  {devices?.legacy && (
+                    <div className="setting-row">
+                      <div>
+                        <b>{LEGACY_LABEL}</b>
+                        <small>{counts(devices.legacy)}</small>
+                      </div>
+                      <button
+                        className="text-button danger"
+                        disabled={offline}
+                        onClick={() => setLegacyDelete(true)}
+                      >
+                        백업 지우기
+                      </button>
                     </div>
-                  ))}
+                  )}
                 </div>
               </section>
               <section className="settings-section" aria-labelledby="set-push">
@@ -4774,31 +4897,94 @@ export default function Home() {
               </button>
             </div>
             <p className="restore-summary">
-              어느 기기의 보관함을 복구할지 골라 주세요.
+              복구할 보관함을 골라 주세요. 다시 설치했다면 복구 코드를
+              입력하세요.
             </p>
             <div className="picker-list">
-              {devicePicker.map((d) => (
+              <button
+                className="pick-row"
+                disabled={restoreBusy}
+                onClick={() =>
+                  void chooseSource({
+                    kind: "self",
+                    label: "이 기기",
+                    last_seen: null,
+                  })
+                }
+              >
+                <span>
+                  <b>이 기기</b>
+                  <small>
+                    {devices?.device
+                      ? deviceDetail(devices.device)
+                      : "아직 백업이 없어요."}
+                  </small>
+                </span>
+              </button>
+              {devices?.legacy && (
                 <button
-                  key={d.id}
                   className="pick-row"
                   disabled={restoreBusy}
-                  onClick={() => void chooseDevice(d)}
+                  onClick={() =>
+                    void chooseSource({
+                      kind: "legacy",
+                      label: LEGACY_LABEL,
+                      last_seen: null,
+                    })
+                  }
                 >
                   <span>
-                    <b>
-                      {deviceLabel(d)}
-                      {d.current ? " · 이 기기" : ""}
-                    </b>
-                    <small>{deviceDetail(d)}</small>
+                    <b>{LEGACY_LABEL}</b>
+                    <small>{counts(devices.legacy)}</small>
                   </span>
                 </button>
-              ))}
-              {!devicePicker.length && <p>아직 백업된 기기가 없어요.</p>}
+              )}
             </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                void findByCode();
+              }}
+            >
+              <label htmlFor="code-input">복구 코드</label>
+              <span className="code-find">
+                <input
+                  id="code-input"
+                  value={devicePicker.code}
+                  placeholder="XXXX-XXXX"
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={20}
+                  aria-invalid={devicePicker.error ? true : undefined}
+                  aria-describedby={
+                    devicePicker.error ? "code-error" : undefined
+                  }
+                  onChange={(e) =>
+                    setDevicePicker({ code: e.target.value, error: "" })
+                  }
+                />
+                <button
+                  className="secondary"
+                  disabled={restoreBusy || offline || !devicePicker.code.trim()}
+                >
+                  {restoreBusy ? (
+                    <LoaderCircle className="spin" size={15} />
+                  ) : null}
+                  찾기
+                </button>
+              </span>
+              {devicePicker.error && (
+                <p id="code-error" className="code-error" role="alert">
+                  {devicePicker.error}
+                </p>
+              )}
+            </form>
           </div>
         </div>
       )}
-      {deviceDelete && (
+      {legacyDelete && (
         <div className="modal-backdrop">
           <div className="dialog-frame">
             <div
@@ -4811,26 +4997,19 @@ export default function Home() {
                 <h2>백업 지우기</h2>
               </div>
               <p>
-                ‘{deviceLabel(deviceDelete)}’의 백업을 지울까요? 그 기기 안의
-                음악은 지워지지 않아요.
+                ‘{LEGACY_LABEL}’을 지울까요? 기기 안의 음악은 지워지지 않아요.
               </p>
-              {recentlyActive(deviceDelete.last_seen, Date.now()) && (
-                <p>
-                  최근 7일 안에 쓰인 기기예요. 그 기기에서 앱을 다시 열면 백업이
-                  다시 쌓여요.
-                </p>
-              )}
               <button
                 className="primary wide"
                 disabled={restoreBusy || offline}
-                onClick={() => void deleteDevice(deviceDelete)}
+                onClick={() => void deleteLegacy()}
               >
                 백업 지우기
               </button>
               <div className="dialog-actions">
                 <button
                   className="text-button"
-                  onClick={() => setDeviceDelete(null)}
+                  onClick={() => setLegacyDelete(false)}
                 >
                   취소
                 </button>
@@ -4957,7 +5136,7 @@ export default function Home() {
               aria-label="기기 이어받기"
             >
               <div className="modal-heading">
-                <h2>{deviceLabel(deviceWarn)}</h2>
+                <h2>{deviceWarn.label}</h2>
               </div>
               <p>
                 이 기기가 아직 사용 중일 수 있어요. 이어받으면 두 앱이 같은

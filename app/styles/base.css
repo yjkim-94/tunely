@@ -2,6 +2,10 @@
 * {
   box-sizing: border-box;
 }
+html {
+  /* No rubber band: the pull-to-refresh indicator replaces it. */
+  overscroll-behavior-y: contain;
+}
 body {
   margin: 0;
   background-color: var(--bg);
@@ -179,4 +183,12 @@ svg {
     transition: none !important;
     animation: none !important;
   }
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

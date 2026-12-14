@@ -120,6 +120,11 @@ end $$;
 
 do $$
 begin
+  -- 함수는 기본으로 PUBLIC에 실행 권한이 있어 anon/authenticated만 빼도 소용없다. PUBLIC에서 먼저 뺀다.
+  revoke all on function adopt_device(text, text) from public;
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant execute on function adopt_device(text, text) to service_role;
+  end if;
   if exists (select 1 from pg_roles where rolname = 'anon') then
     revoke all on function adopt_device(text, text) from anon;
   end if;
@@ -127,3 +132,62 @@ begin
     revoke all on function adopt_device(text, text) from authenticated;
   end if;
 end $$;
+
+-- 6) 기기 복구 코드: 설치를 지우고 다시 깔아도 자기 기기 백업을 찾는 8자 코드 (표시는 XXXX-XXXX).
+-- 헷갈리는 0·O·1·I·L을 뺀 31자. 다시 실행해도 안전하고, 행은 하나도 지우지 않는다.
+create or replace function gen_device_code() returns text
+language plpgsql volatile security invoker as $$
+declare
+  chars constant text := '23456789ABCDEFGHJKMNPQRSTUVWXYZ';
+  result text;
+begin
+  loop
+    result := '';
+    for i in 1..8 loop
+      result := result || substr(chars, 1 + floor(random() * length(chars))::int, 1);
+    end loop;
+    exit when not exists (select 1 from devices where code = result);
+  end loop;
+  return result;
+end $$;
+
+-- 먼저 비워 둘 수 있는 칸으로 더하고, 기존 행을 채운 뒤에 기본값·not null·unique를 건다.
+alter table devices add column if not exists code text;
+-- 행마다 따로 채운다: 한 문장으로 하면 같은 문장 안에서 먼저 만든 코드가 중복 검사에 보이지 않는다.
+do $$
+declare
+  r record;
+begin
+  for r in select id from devices where code is null loop
+    update devices set code = gen_device_code() where id = r.id;
+  end loop;
+end $$;
+alter table devices alter column code set default gen_device_code();
+alter table devices alter column code set not null;
+
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where contype = 'u' and conrelid = 'public.devices'::regclass and conname = 'devices_code_key'
+  ) then
+    alter table public.devices add constraint devices_code_key unique (code);
+  end if;
+end $$;
+
+do $$
+begin
+  revoke all on function gen_device_code() from public;
+  if exists (select 1 from pg_roles where rolname = 'service_role') then
+    grant execute on function gen_device_code() to service_role;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on function gen_device_code() from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on function gen_device_code() from authenticated;
+  end if;
+end $$;
+
+-- PostgREST가 새 열(code)과 함수를 바로 알도록 스키마 캐시를 다시 읽게 한다.
+notify pgrst, 'reload schema';

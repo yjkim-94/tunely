@@ -2,9 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   defaultDeviceName,
+  formatCode,
   initKey,
   isDeviceId,
   newDeviceId,
+  normalizeCode,
   recentlyActive,
   shouldAdopt,
 } from "./device.ts";
@@ -62,14 +64,35 @@ test("recentlyActive is true within 7 days", () => {
   assert.equal(recentlyActive("not a date", now), false);
 });
 
-test("shouldAdopt only for an empty library and another real device", () => {
-  assert.equal(shouldAdopt(ID, "B".repeat(22), 0), true);
-  assert.equal(shouldAdopt("legacy", "B".repeat(22), 0), false);
-  assert.equal(shouldAdopt(ID, ID, 0), false);
+test("shouldAdopt only for a code-found device and an empty library", () => {
+  assert.equal(shouldAdopt("code", 0), true);
+  assert.equal(shouldAdopt("legacy", 0), false);
+  assert.equal(shouldAdopt("self", 0), false);
 });
 
 test("shouldAdopt is false when library not empty", () => {
-  assert.equal(shouldAdopt(ID, "B".repeat(22), 3), false);
+  assert.equal(shouldAdopt("code", 3), false);
+});
+
+test("normalizeCode upper-cases and drops dashes and spaces", () => {
+  assert.equal(normalizeCode("abcd-2345"), "ABCD2345");
+  assert.equal(normalizeCode("  ab cd - 23 45 "), "ABCD2345");
+  assert.equal(normalizeCode("ABCD2345"), "ABCD2345");
+});
+
+test("normalizeCode rejects wrong length and look-alike characters", () => {
+  assert.equal(normalizeCode("ABCD234"), null);
+  assert.equal(normalizeCode("ABCD23456"), null);
+  assert.equal(normalizeCode("ABCD-234O"), null);
+  assert.equal(normalizeCode("ABCD-2341"), null);
+  assert.equal(normalizeCode("ABCD-234I"), null);
+  assert.equal(normalizeCode("ABCD-234L"), null);
+  assert.equal(normalizeCode(""), null);
+});
+
+test("formatCode shows XXXX-XXXX", () => {
+  assert.equal(formatCode("ABCD2345"), "ABCD-2345");
+  assert.equal(formatCode("ABC"), "ABC");
 });
 
 test("initial backup key is per device", () => {

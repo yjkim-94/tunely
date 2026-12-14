@@ -27,6 +27,7 @@ export const Library = make("Library", Lu.Library);
 export const ListMusic = make("ListMusic", Lu.ListMusic);
 export const Settings = make("Settings", Lu.Settings);
 export const Plus = make("Plus", Lu.Plus);
+export const RefreshCw = make("RefreshCw", Lu.RefreshCw);
 export const ArrowDownToLine = make("ArrowDownToLine", Lu.ArrowDownToLine);
 export const Play = make("Play", Lu.Play);
 export const Pause = make("Pause", Lu.Pause);
