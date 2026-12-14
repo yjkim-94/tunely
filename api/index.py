@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 load_dotenv('.env.local')
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
 TTL=30*24*60*60
+RENEW_AFTER=24*60*60
 COOKIE='soriham_session'
 ROOT=Path(__file__).resolve().parent.parent/'backend'
 
@@ -67,6 +68,13 @@ def configured():
 def signature(value):
     return hmac.new(os.environ['SESSION_SECRET'].encode(),(value+os.environ['APP_PASSWORD_HASH']).encode(),hashlib.sha256).hexdigest()
 
+def session_cookie_args():
+    return dict(max_age=TTL,httponly=True,secure=os.getenv('COOKIE_SECURE','true').lower()!='false',samesite='strict',path='/')
+
+def issue_session():
+    expiry=int(time.time())+TTL; value=f'{expiry}.{secrets.token_hex(16)}'
+    return value+'.'+signature(value)
+
 def auth(request:Request):
     configured()
     try:
@@ -74,6 +82,10 @@ def auth(request:Request):
         value=expiry+'.'+nonce
         if int(expiry)<=time.time() or int(expiry)>time.time()+TTL+60 or not hmac.compare_digest(signature(value),sig): raise ValueError()
     except (ValueError,TypeError): raise HTTPException(401,'다시 로그인해 주세요.')
+    # Sliding expiry: at most one renewal a day. The middleware attaches the cookie to whatever response the endpoint returns.
+    if int(expiry)-time.time()<TTL-RENEW_AFTER:
+        request.state.renewed_session=issue_session()
+    # Always the ORIGINAL token: it is the stable rate-limit key even if the client ignores Set-Cookie.
     return token
 
 def canonical_url(value):
@@ -113,6 +125,8 @@ async def protection(request:Request,call_next):
                 chunks.append(chunk)
             request._body=b''.join(chunks)
     response=await call_next(request)
+    renewed=getattr(request.state,'renewed_session',None)
+    if renewed and not any(h.startswith(COOKIE+'=') for h in response.headers.getlist('set-cookie')): response.set_cookie(COOKIE,renewed,**session_cookie_args())
     response.headers['Cache-Control']='no-store'
     response.headers['X-Content-Type-Options']='nosniff'
     return response
@@ -144,12 +158,13 @@ async def login(body:Login,request:Request,response:Response):
     configured(); rate('login:'+client_ip(request),5,60)
     try: await asyncio.to_thread(PasswordHasher().verify,os.environ['APP_PASSWORD_HASH'],body.password)
     except (VerificationError,InvalidHashError): raise HTTPException(401,'비밀번호를 확인해 주세요.')
-    expiry=int(time.time())+TTL; value=f'{expiry}.{secrets.token_hex(16)}'
-    response.set_cookie(COOKIE,value+'.'+signature(value),max_age=TTL,httponly=True,secure=os.getenv('COOKIE_SECURE','true').lower()!='false',samesite='strict',path='/')
-    return {'authenticated':True,'expires':expiry}
+    token=issue_session()
+    response.set_cookie(COOKIE,token,**session_cookie_args())
+    return {'authenticated':True,'expires':int(token.split('.')[0])}
 
 @app.get('/api/auth/session')
-async def session(token=Depends(auth)): return {'authenticated':True,'expires':int(token.split('.')[0])}
+async def session(request:Request,token=Depends(auth)):
+    return {'authenticated':True,'expires':int((getattr(request.state,'renewed_session',None) or token).split('.')[0])}
 
 @app.post('/api/auth/logout')
 async def logout(response:Response):
