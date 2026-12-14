@@ -350,7 +350,9 @@ async def create_job(body:JobIn,token=Depends(auth),dev=Depends(device)):
 
 @app.get('/api/jobs')
 async def list_jobs(token=Depends(auth),dev=Depends(device)):
-    mine={'or':f'(device_id.eq.{dev},device_id.is.null)'} if dev else {'device_id':'is.null'}   # own jobs plus pre-device ones
+    # Only this device's own requests. A pre-device request (old app version, NULL) is left to old apps:
+    # a new app taking it would store another person's song.
+    mine={'device_id':'eq.'+dev if dev else 'is.null'}
     async with shared_client():
         rows=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'status':'in.(queued,processing,ready,failed)','order':'created_at.asc',**mine})
         ready=[r for r in rows if r['status']=='ready']
@@ -367,9 +369,9 @@ async def list_jobs(token=Depends(auth),dev=Depends(device)):
         return {'jobs':rows,'agent':{'online':is_online(seen),'last_seen':seen}}
 
 async def own_job(id,dev):
-    # A missing row stays a no-op (idempotent); only another device's row is refused. Pre-device (NULL) rows belong to everyone.
+    # A missing row stays a no-op (idempotent); a row of another device is refused. NULL rows are only for apps without a device id.
     rows=await sb('GET','/rest/v1/jobs',params={'select':'device_id','id':'eq.'+id})
-    if rows and rows[0].get('device_id') not in (None,dev): raise HTTPException(404,'다른 기기의 요청이에요.')
+    if rows and rows[0].get('device_id')!=dev: raise HTTPException(404,'다른 기기의 요청이에요.')
 
 @app.post('/api/jobs/{id}/received')
 async def received(id:str,token=Depends(auth),dev=Depends(device)):
@@ -377,7 +379,7 @@ async def received(id:str,token=Depends(auth),dev=Depends(device)):
     # One lookup serves the ownership check and the backup row (status is checked here, not in the query).
     rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec,device_id,status','id':'eq.'+id})
     j=rows[0] if rows else None
-    if j and j.get('device_id') not in (None,dev): raise HTTPException(404,'다른 기기의 요청이에요.')
+    if j and j.get('device_id')!=dev: raise HTTPException(404,'다른 기기의 요청이에요.')
     if j and j.get('status')=='ready':
         # Text-only library backup; keep an existing row so titles edited on the phone survive a restore.
         await sb('POST','/rest/v1/library_tracks',json={'device_id':backup_key(dev),'video_id':j['video_id'],'title':j['title'],'artist':j['artist'],'duration':j['duration'],'codec':j['source_codec']},
