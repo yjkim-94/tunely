@@ -143,6 +143,23 @@ def rate(key,limit,period=60):
     if count>=limit: raise HTTPException(429,'잠시 후 다시 시도해 주세요.')
     _attempts[key]=(start,count+1)
 
+# X-Device-Id picks the library; none means the pre-device behaviour. last_seen is touched at most every 10 minutes per device.
+DEVICE_ID=r'^[A-Za-z0-9_-]{22}$'
+_touched={}
+async def device(request:Request):
+    dev=request.headers.get('x-device-id')
+    if dev is None: return None
+    if not re.fullmatch(DEVICE_ID,dev): raise HTTPException(400,'잘못된 기기 번호입니다.')
+    now=time.monotonic()
+    if now-_touched.get(dev,-1e9)>600:
+        await sb('POST','/rest/v1/devices',json={'id':dev,'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
+        if len(_touched)>2048:
+            for k in list(_touched):
+                if now-_touched[k]>600: _touched.pop(k,None)
+        _touched[dev]=now
+    return dev
+def backup_key(dev): return dev or 'legacy'
+
 def client_ip(request):
     """Caller IP for rate limits: Vercel's own headers first (not client-settable), then proxies, then the socket."""
     h=request.headers
@@ -343,13 +360,13 @@ async def list_jobs(token=Depends(auth)):
         return {'jobs':rows,'agent':{'online':is_online(seen),'last_seen':seen}}
 
 @app.post('/api/jobs/{id}/received')
-async def received(id:str,token=Depends(auth)):
+async def received(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec','id':'eq.'+id,'status':'eq.ready'})
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec,device_id','id':'eq.'+id,'status':'eq.ready'})
     if rows:
         j=rows[0]
         # Text-only library backup; keep an existing row so titles edited on the phone survive a restore.
-        await sb('POST','/rest/v1/library_tracks',json={'video_id':j['video_id'],'title':j['title'],'artist':j['artist'],'duration':j['duration'],'codec':j['source_codec']},
+        await sb('POST','/rest/v1/library_tracks',json={'device_id':backup_key(dev),'video_id':j['video_id'],'title':j['title'],'artist':j['artist'],'duration':j['duration'],'codec':j['source_codec']},
                  headers={'Prefer':'resolution=ignore-duplicates'})
     # The audio is on the phone now. Delete the row first: if that fails nothing is lost and the
     # phone retries; a leftover file is only garbage (a ready row without its file would not be).
@@ -493,16 +510,18 @@ async def cleanup(request:Request):
 # Library backup: titles, artists and playlists only (never audio), so the
 # library can be re-requested after the phone loses its app data.
 @app.get('/api/library')
-async def library(token=Depends(auth)):
-    tracks=await sb('GET','/rest/v1/library_tracks',params={'select':'video_id,title,artist,duration,codec,trim_start,trim_end,added_at','order':'added_at.asc'})
-    playlists=await sb('GET','/rest/v1/library_playlists',params={'select':'id,name,tracks,updated_at','order':'updated_at.asc'})
+async def library(token=Depends(auth),dev=Depends(device),device:str|None=None):
+    if device is not None and device!='legacy' and not re.fullmatch(DEVICE_ID,device): raise HTTPException(400,'잘못된 기기 번호입니다.')
+    key='eq.'+(device if device is not None else backup_key(dev))
+    tracks=await sb('GET','/rest/v1/library_tracks',params={'select':'video_id,title,artist,duration,codec,trim_start,trim_end,added_at','device_id':key,'order':'added_at.asc'})
+    playlists=await sb('GET','/rest/v1/library_playlists',params={'select':'id,name,tracks,updated_at','device_id':key,'order':'updated_at.asc'})
     return {'tracks':tracks,'playlists':playlists}
 
 def in_list(values):
     return 'in.('+','.join('"'+v.replace('\\','\\\\').replace('"','\\"')+'"' for v in values)+')'
 
 @app.post('/api/library/sync')
-async def library_sync(body:LibSync,token=Depends(auth)):
+async def library_sync(body:LibSync,token=Depends(auth),dev=Depends(device)):
     rate('library:'+token,120)
     for t in body.delete_tracks:
         if not re.fullmatch(VIDEO_ID,t): raise HTTPException(400,'잘못된 곡 ID입니다.')
@@ -511,15 +530,15 @@ async def library_sync(body:LibSync,token=Depends(auth)):
     merge={'Prefer':'resolution=merge-duplicates'}
     # Only fields the client really sent are written (an omitted field keeps its stored value);
     # PostgREST needs identical keys per batch, so rows are grouped by their key set.
-    groups={}
+    key=backup_key(dev);groups={}
     for t in body.tracks:
-        row=t.model_dump(exclude_unset=True);groups.setdefault(tuple(sorted(row)),[]).append(row)
+        row={'device_id':key,**t.model_dump(exclude_unset=True)};groups.setdefault(tuple(sorted(row)),[]).append(row)
     for rows in groups.values(): await sb('POST','/rest/v1/library_tracks',json=rows,headers=merge)
-    if body.playlists: await sb('POST','/rest/v1/library_playlists',json=[p.model_dump() for p in body.playlists],headers=merge)
+    if body.playlists: await sb('POST','/rest/v1/library_playlists',json=[{'device_id':key,**p.model_dump()} for p in body.playlists],headers=merge)
     for i in range(0,len(body.delete_tracks),100):
-        await sb('DELETE','/rest/v1/library_tracks',params={'video_id':in_list(body.delete_tracks[i:i+100])})
+        await sb('DELETE','/rest/v1/library_tracks',params={'device_id':'eq.'+key,'video_id':in_list(body.delete_tracks[i:i+100])})
     for i in range(0,len(body.delete_playlists),100):
-        await sb('DELETE','/rest/v1/library_playlists',params={'id':in_list(body.delete_playlists[i:i+100])})
+        await sb('DELETE','/rest/v1/library_playlists',params={'device_id':'eq.'+key,'id':in_list(body.delete_playlists[i:i+100])})
     return {'ok':True}
 
 # ---------------------------------------------------------------------------
