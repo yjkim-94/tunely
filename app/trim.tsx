@@ -112,8 +112,8 @@ export function TrimSheet({
       if (!g) return;
       g.scale(dpr, dpr);
       const css = getComputedStyle(c);
-      const accent = css.getPropertyValue("--accent").trim();
-      const soft = css.getPropertyValue("--ink-soft").trim();
+      const accent = css.getPropertyValue("--ink").trim();
+      const soft = css.getPropertyValue("--text-2").trim();
       const w = r.width,
         h = r.height;
       const list = peaks?.length

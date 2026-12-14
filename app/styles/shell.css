@@ -267,7 +267,7 @@ main {
   color: var(--accent-text);
 }
 
-/* ---------- splash & login (on the desk) ---------- */
+/* ---------- splash & login ---------- */
 .splash {
   display: flex;
   flex-direction: column;
@@ -275,7 +275,15 @@ main {
   justify-content: center;
   height: 100dvh;
   gap: var(--space-4);
-  color: var(--on-desk-soft);
+  color: var(--text-2);
+}
+.splash .brand-mark,
+.welcome .brand-mark {
+  transform: none;
+  border: 0;
+  box-shadow: none;
+  background: var(--ink);
+  color: var(--ink-on);
 }
 .welcome {
   max-width: 420px;
@@ -286,36 +294,26 @@ main {
   flex-direction: column;
   justify-content: center;
   text-align: center;
-  color: var(--on-desk);
+  color: var(--text);
+}
+.welcome .brand-mark.big {
+  width: 84px;
+  height: 84px;
+  margin: 0 auto var(--space-6);
+  border-radius: var(--r-lg);
 }
 .welcome h1 {
   font-size: var(--text-display);
+  font-weight: 800;
+  letter-spacing: -0.02em;
 }
 .welcome > p {
   font-size: var(--text-md);
-  color: var(--on-desk-soft);
+  color: var(--text-2);
   margin: var(--space-2) 0 var(--space-6);
 }
 .welcome form {
   text-align: left;
-  background: var(--paper);
-  color: var(--ink);
-  border: var(--line);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-lg);
-  padding: var(--space-6) var(--space-5) var(--space-5);
-  position: relative;
-}
-.welcome form::before {
-  content: "";
-  position: absolute;
-  top: -11px;
-  left: 50%;
-  width: 72px;
-  height: 22px;
-  margin-left: -36px;
-  background: var(--tape);
-  transform: rotate(-3deg);
 }
 .welcome form label {
   font-size: var(--text-sm);
@@ -326,11 +324,13 @@ main {
 .welcome form input {
   width: 100%;
   margin-bottom: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--line-color);
 }
 .welcome > small {
   margin-top: var(--space-5);
   font-size: var(--text-xs);
-  color: var(--on-desk-soft);
+  color: var(--text-2);
 }
 
 /* ---------- toast, dialogs ---------- */
@@ -340,9 +340,9 @@ main {
   left: 50%;
   transform: translateX(-50%);
   background: var(--ink);
-  color: var(--paper);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-md);
+  color: var(--ink-on);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-float);
   padding: var(--space-3) var(--space-4);
   max-width: min(560px, calc(100vw - 32px));
   width: max-content;
@@ -355,7 +355,7 @@ main {
 .toast-action {
   min-height: 44px;
   padding: 0 var(--space-2);
-  color: var(--paper);
+  color: var(--ink-on);
   font-size: var(--text-sm);
   font-weight: 700;
   text-decoration: underline;
@@ -366,7 +366,7 @@ main {
   opacity: 0.7;
 }
 .toast :focus-visible {
-  outline-color: var(--paper);
+  outline-color: var(--ink-on);
 }
 .modal-backdrop::before {
   content: "";
@@ -387,11 +387,10 @@ main {
     max(16px, var(--safe-b)) var(--gutter-l);
 }
 .dialog {
-  background: var(--paper);
-  color: var(--ink);
-  border: var(--line);
-  border-radius: var(--radius-sm);
-  box-shadow: var(--shadow-lg);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: var(--r-lg);
+  box-shadow: var(--shadow-float);
   padding: var(--space-6) var(--space-5) var(--space-5);
   max-width: 440px;
   width: 100%;
@@ -407,10 +406,10 @@ main {
   gap: var(--space-3);
 }
 .modal-heading h2 {
-  font-family: var(--font-title);
-  font-weight: var(--title-weight);
+  font-weight: 700;
   font-size: var(--text-h2);
-  line-height: 1.15;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
 }
 .full-player .modal-heading .eyebrow {
   color: var(--ink-soft);
@@ -438,19 +437,6 @@ main {
 .dialog-frame > .dialog {
   max-width: none;
 }
-.dialog-frame::before {
-  content: "";
-  position: absolute;
-  top: -11px;
-  left: 50%;
-  width: 72px;
-  height: 22px;
-  margin-left: -36px;
-  background: var(--tape);
-  transform: rotate(-3deg);
-  z-index: 1;
-  pointer-events: none;
-}
 .queue-actions {
   display: flex;
   flex-wrap: wrap;
@@ -468,7 +454,7 @@ main {
   display: flex;
   width: 100%;
   min-height: 52px;
-  border-top: var(--line-dotted);
+  border-top: 1px solid var(--line-color);
   gap: var(--space-3);
   text-align: left;
   font-size: var(--text-md);
@@ -479,7 +465,7 @@ main {
 }
 .restore-summary {
   font-size: var(--text-sm);
-  color: var(--ink-soft);
+  color: var(--text-2);
   margin: 0 0 var(--space-2);
 }
 .picker > input {
@@ -497,7 +483,7 @@ main {
   gap: var(--space-3);
   min-height: 60px;
   padding: var(--space-2) 0;
-  border-top: var(--line-dotted);
+  border-top: 1px solid var(--line-color);
   text-align: left;
 }
 .pick-row > span:nth-child(2) {
@@ -531,23 +517,24 @@ main {
   width: 26px;
   height: 26px;
   border-radius: 50%;
-  border: var(--line);
-  background: var(--paper);
+  border: 2px solid var(--text-2);
+  background: transparent;
   display: flex;
   align-items: center;
   justify-content: center;
   flex: none;
 }
 .pick-row.on .pick-check {
-  background: var(--accent);
-  color: var(--accent-ink);
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--ink-on);
 }
 .dialog > .wide {
   margin-top: var(--space-4);
 }
 .dialog > p {
   font-size: var(--text-sm);
-  color: var(--ink-soft);
+  color: var(--text-2);
 }
 
 /* ---------- mobile index tabs ---------- */
