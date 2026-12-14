@@ -74,7 +74,9 @@ import {
   flushLibrary,
   initialBackup,
   installSyncHooks,
+  pauseSync,
   resetForAdopt,
+  resumeSync,
   whenIdle,
   onSyncChange,
   setSyncPoster,
@@ -1974,14 +1976,19 @@ export default function Home() {
           return;
         }
         setDeviceWarn(null);
-        await whenIdle();
-        await flushLibrary();
-        const r: { id: string; name: string } = await (
-          await api("devices/adopt", { target: src.id })
-        ).json();
-        setDeviceId(src.id);
-        if (r.name) setDeviceName(r.name);
-        resetForAdopt();
+        // No backup batch may start or still be in flight under the old id while it is replaced.
+        pauseSync();
+        try {
+          await whenIdle();
+          const r: { id: string; name: string } = await (
+            await api("devices/adopt", { target: src.id })
+          ).json();
+          setDeviceId(src.id);
+          if (r.name) setDeviceName(r.name);
+          resetForAdopt();
+        } finally {
+          resumeSync();
+        }
         void loadDevices().catch(() => {});
       }
       // Playlists come back right away; their songs appear as each one is received.

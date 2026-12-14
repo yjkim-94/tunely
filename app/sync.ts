@@ -103,6 +103,14 @@ export function onSyncChange(fn: () => void) {
   return () => void listeners.delete(fn);
 }
 /** Resolves when no flush is running (immediately if none is). */
+// While a device id is being adopted no batch may start: it would be sent under the old id.
+let paused = false;
+export function pauseSync() {
+  paused = true;
+}
+export function resumeSync() {
+  paused = false;
+}
 export function whenIdle(): Promise<void> {
   return flushing
     ? new Promise((resolve) => idleWaiters.push(resolve))
@@ -177,7 +185,7 @@ type Unit =
   | { p: string; del: true };
 
 export async function flushLibrary() {
-  if (flushing || !poster || !navigator.onLine) return;
+  if (paused || flushing || !poster || !navigator.onLine) return;
   const snapshot = load();
   const seen = { ...seq };
   const tIds = Object.keys(snapshot.t);

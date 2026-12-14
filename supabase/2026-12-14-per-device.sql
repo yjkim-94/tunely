@@ -86,6 +86,9 @@ language plpgsql security invoker as $$
 declare
   adopted text;
 begin
+  -- Hold off backup writes until this transaction ends, so the "no backup yet" check below
+  -- cannot be passed by a sync that commits in between.
+  lock table library_tracks, library_playlists in share row exclusive mode;
   if exists (select 1 from library_tracks where device_id = cur)
      or exists (select 1 from library_playlists where device_id = cur) then
     raise exception 'has_backup' using errcode = 'P0001';
@@ -96,13 +99,18 @@ begin
     raise exception 'no_target' using errcode = 'P0002';
   end if;
 
-  -- A song both devices are still waiting for: keep the target's request, drop this install's
-  -- duplicate (one active request per song per device, see jobs_active_video_device). Its
-  -- leftover upload folder is removed by the cleanup cron's orphan sweep.
-  delete from jobs c
-  where c.device_id = cur and c.status in ('queued', 'processing', 'ready')
-    and exists (select 1 from jobs t where t.device_id = target and t.video_id = c.video_id
-                and t.status in ('queued', 'processing', 'ready'));
+  -- A song both devices are still waiting for: keep the request that is further along
+  -- (ready > processing > queued; the target's on a tie) and drop the other, so a request the PC
+  -- is already working on is not cancelled. One active request per song per device, see
+  -- jobs_active_video_device; a dropped request's upload folder goes in the cleanup cron's sweep.
+  delete from jobs j
+  using jobs c, jobs t
+  where c.device_id = cur and t.device_id = target and c.video_id = t.video_id
+    and c.status in ('queued', 'processing', 'ready') and t.status in ('queued', 'processing', 'ready')
+    and j.id = case
+      when (case c.status when 'ready' then 3 when 'processing' then 2 else 1 end)
+         > (case t.status when 'ready' then 3 when 'processing' then 2 else 1 end)
+      then t.id else c.id end;
   update jobs set device_id = target where device_id = cur;
   update push_subscriptions set device_id = target where device_id = cur;
   delete from devices where id = cur;
