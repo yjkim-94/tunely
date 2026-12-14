@@ -90,6 +90,7 @@ import { SeekBar } from "./seekbar";
 import { PlayerControls } from "./controls";
 import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
+import { sampleTint, tintStyle, useTint } from "./tint";
 
 if (typeof window !== "undefined") installSyncHooks();
 type LibTrack = {
@@ -1342,6 +1343,13 @@ export default function Home() {
             throw new Error(
               "받은 음원 조각이 맞지 않아 처음부터 다시 받아요. 잠시 후 다시 시도할게요.",
             );
+          // Cover colour for the player (DESIGN.md 3.3). Written to meta only, never tracks.
+          if (outcome === "added" && art?.size) {
+            const id = job.video_id;
+            void sampleTint(new Blob([art], { type: "image/jpeg" }))
+              .then((tint) => db.meta.update(id, { tint }))
+              .catch(() => {});
+          }
           await refresh();
           // iOS may grant persistent storage once there is something worth keeping.
           if (outcome === "added" && navigator.storage?.persist)
@@ -1932,6 +1940,8 @@ export default function Home() {
   const pending = jobs.filter((j) =>
     ["queued", "processing", "ready"].includes(j.status),
   ).length;
+  // Current song's cover colour for the mini and full player (DESIGN.md 3.3).
+  const tint = useTint(current);
   // Swipe the full player down to close it (DESIGN.md §10). Only starts from the upper
   // part of the sheet while it is scrolled to the top, so the seek bar and buttons work.
   const sheetRef = useRef<HTMLElement>(null);
@@ -2222,7 +2232,13 @@ export default function Home() {
   // 아티스트순: one block per artist, each with a header (name, count, play that artist).
   const artistGroups = useMemo(() => groupByArtist(visible), [visible]);
   const toast = notice ? (
-    <div role="status" className="toast" onClick={() => setNotice("")}>
+    <div
+      role="status"
+      className={
+        "toast" + (expanded ? " over-player" : current ? " above-mini" : "")
+      }
+      onClick={() => setNotice("")}
+    >
       <span>{notice.text}</span>
       {notice.action && (
         <button
@@ -2395,6 +2411,23 @@ export default function Home() {
                     ? "PC 온라인"
                     : "PC 오프라인"}
               </span>
+            )}
+            {pending > 0 && (
+              <button
+                className="queue-link"
+                aria-label={`PC 저장 대기열 ${pending}곡 보기`}
+                onClick={() =>
+                  document.querySelector(".queue-panel")?.scrollIntoView({
+                    behavior: matchMedia("(prefers-reduced-motion: reduce)")
+                      .matches
+                      ? "auto"
+                      : "smooth",
+                    block: "start",
+                  })
+                }
+              >
+                <ArrowDownToLine size={14} /> PC 저장 {pending}
+              </button>
             )}
           </div>
         </header>
@@ -3506,7 +3539,7 @@ export default function Home() {
         }}
       />
       {current && (
-        <div className="mini-player glass glass-tint">
+        <div className="mini-player glass glass-tint" style={tintStyle(tint)}>
           <span className="glass-rim" aria-hidden="true" />
           <button className="now-playing" onClick={() => setExpanded(true)}>
             <Cover track={current} />
@@ -3595,6 +3628,7 @@ export default function Home() {
           <section
             ref={sheetRef}
             className="full-player"
+            style={tintStyle(tint)}
             onTouchStart={onSheetTouchStart}
             onTouchMove={onSheetTouchMove}
             onTouchEnd={onSheetTouchEnd}

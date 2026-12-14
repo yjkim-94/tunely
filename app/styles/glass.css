@@ -46,20 +46,31 @@
   background: rgba(250, 250, 248, 0.62);
   color: var(--text);
 }
-/* cover-colour glass: mini player. Text --cover-ink. */
+/* cover-colour glass: mini player. Text --cover-ink. --cover already passes 4.5:1 with
+   --cover-ink; keeping it ≥ 82% opaque keeps text readable over any page or cover. */
 .glass-tint {
-  background: color-mix(in srgb, var(--cover) 72%, transparent);
+  background: color-mix(in srgb, var(--cover) 86%, transparent);
   color: var(--cover-ink);
 }
 /* dark glass: full-player control panel. Text --cover-ink. */
 .glass-dark {
-  background: color-mix(in srgb, var(--cover) 45%, rgba(0, 0, 0, 0.25));
+  background: color-mix(in srgb, var(--cover) 82%, transparent);
   color: var(--cover-ink);
 }
 /* clear glass: small buttons over the cover. Text --cover-ink. */
 .glass-clear {
-  background: rgba(255, 255, 255, 0.12);
+  background: color-mix(in srgb, var(--cover) 60%, transparent);
   color: var(--cover-ink);
+}
+
+/* text-carrying cover glass: softer sheen so white text keeps its contrast */
+.glass-tint > .glass-rim,
+.glass-dark > .glass-rim {
+  background: linear-gradient(
+    155deg,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0) 40%
+  );
 }
 
 /* dark theme: the light glass turns into dark glass with light text */
