@@ -143,6 +143,24 @@ def rate(key,limit,period=60):
     if count>=limit: raise HTTPException(429,'잠시 후 다시 시도해 주세요.')
     _attempts[key]=(start,count+1)
 
+# X-Device-Id picks the library; none means the pre-device behaviour. last_seen is touched at most every 10 minutes per device.
+DEVICE_ID=r'^[A-Za-z0-9_-]{22}$'
+_touched={}
+async def device(request:Request):
+    dev=request.headers.get('x-device-id')
+    if dev is None: return None
+    if not re.fullmatch(DEVICE_ID,dev): raise HTTPException(400,'잘못된 기기 번호입니다.')
+    now=time.monotonic()
+    if now-_touched.get(dev,-1e9)>600:
+        try: await sb('POST','/rest/v1/devices',json={'id':dev,'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
+        except Exception: pass  # last_seen is best-effort; the request's own queries report real outages
+        if len(_touched)>2048:
+            for k in list(_touched):
+                if now-_touched[k]>600: _touched.pop(k,None)
+        _touched[dev]=now
+    return dev
+def backup_key(dev): return dev or 'legacy'
+
 def client_ip(request):
     """Caller IP for rate limits: Vercel's own headers first (not client-settable), then proxies, then the socket."""
     h=request.headers
@@ -218,7 +236,7 @@ async def search(body:Search,request:Request,token=Depends(auth)):
 # Download queue. Windows PC agent does the YouTube work; Supabase holds the
 # queue (jobs table) and the transient files (transfers bucket).
 BUCKET='transfers'
-JOB_FIELDS='id,video_id,title,artist,duration,thumbnail,status,progress,stage,error,created_at,ready_at,parts,size,source_codec,peaks'
+JOB_FIELDS='id,video_id,title,artist,duration,thumbnail,status,progress,stage,error,created_at,ready_at,parts,size,source_codec,peaks,device_id'
 AGENT_ONLINE=30
 # Cleanup cron: how long each kind of row is kept (processing rows are left to claim_job).
 READY_DAYS=7      # by ready_at: finished on the PC but never received by the phone
@@ -315,20 +333,21 @@ async def agent_seen():
     return rows[0]['last_seen'] if rows else None
 
 @app.post('/api/jobs')
-async def create_job(body:JobIn,token=Depends(auth)):
+async def create_job(body:JobIn,token=Depends(auth),dev=Depends(device)):
     rate('jobs:'+token,60)
     video=canonical_url(body.url).rsplit('=',1)[1]
-    existing=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'video_id':'eq.'+video,'status':'in.(queued,processing,ready)'})
+    existing=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'video_id':'eq.'+video,'status':'in.(queued,processing,ready)','device_id':'eq.'+dev if dev else 'is.null'})
     if existing: return existing[0]
     row={'video_id':video,'title':body.title or 'YouTube '+video,'artist':body.artist,'duration':body.duration,
-         'thumbnail':f'https://i.ytimg.com/vi/{video}/hqdefault.jpg'}   # fixed host: the client's value is ignored
+         'thumbnail':f'https://i.ytimg.com/vi/{video}/hqdefault.jpg','device_id':dev}   # fixed host: the client's value is ignored
     rows=await sb('POST','/rest/v1/jobs',params={'select':JOB_FIELDS},json=row,headers={'Prefer':'return=representation'})
     return rows[0]
 
 @app.get('/api/jobs')
-async def list_jobs(token=Depends(auth)):
+async def list_jobs(token=Depends(auth),dev=Depends(device)):
+    mine={'or':f'(device_id.eq.{dev},device_id.is.null)'} if dev else {'device_id':'is.null'}   # own jobs plus pre-device ones
     async with shared_client():
-        rows=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'status':'in.(queued,processing,ready,failed)','order':'created_at.asc'})
+        rows=await sb('GET','/rest/v1/jobs',params={'select':JOB_FIELDS,'status':'in.(queued,processing,ready,failed)','order':'created_at.asc',**mine})
         ready=[r for r in rows if r['status']=='ready']
         paths=[p for r in ready for p in [*audio_paths(r['id'],r['parts']),r['id']+'/cover.jpg']]
         urls=await sign_many(paths) if paths else {}
@@ -342,14 +361,20 @@ async def list_jobs(token=Depends(auth)):
         seen=await agent_seen()
         return {'jobs':rows,'agent':{'online':is_online(seen),'last_seen':seen}}
 
+async def own_job(id,dev):
+    # A missing row stays a no-op (idempotent); only another device's row is refused. Pre-device (NULL) rows belong to everyone.
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'device_id','id':'eq.'+id})
+    if rows and rows[0].get('device_id') not in (None,dev): raise HTTPException(404,'다른 기기의 요청이에요.')
+
 @app.post('/api/jobs/{id}/received')
-async def received(id:str,token=Depends(auth)):
+async def received(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec','id':'eq.'+id,'status':'eq.ready'})
+    await own_job(id,dev)
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'video_id,title,artist,duration,source_codec,device_id','id':'eq.'+id,'status':'eq.ready'})
     if rows:
         j=rows[0]
         # Text-only library backup; keep an existing row so titles edited on the phone survive a restore.
-        await sb('POST','/rest/v1/library_tracks',json={'video_id':j['video_id'],'title':j['title'],'artist':j['artist'],'duration':j['duration'],'codec':j['source_codec']},
+        await sb('POST','/rest/v1/library_tracks',json={'device_id':backup_key(dev),'video_id':j['video_id'],'title':j['title'],'artist':j['artist'],'duration':j['duration'],'codec':j['source_codec']},
                  headers={'Prefer':'resolution=ignore-duplicates'})
     # The audio is on the phone now. Delete the row first: if that fails nothing is lost and the
     # phone retries; a leftover file is only garbage (a ready row without its file would not be).
@@ -358,14 +383,16 @@ async def received(id:str,token=Depends(auth)):
     return {'ok':True}
 
 @app.post('/api/jobs/{id}/retry')
-async def retry(id:str,token=Depends(auth)):
+async def retry(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
+    await own_job(id,dev)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.failed'},json={'status':'queued','error':None,'progress':None,'stage':None})
     return {'ok':True}
 
 @app.delete('/api/jobs/{id}')
-async def cancel_job(id:str,token=Depends(auth)):
+async def cancel_job(id:str,token=Depends(auth),dev=Depends(device)):
     id=job_id(id)
+    await own_job(id,dev)
     await sb('DELETE','/rest/v1/jobs',params={'id':'eq.'+id})
     await remove_files([id])
     return {'ok':True}
@@ -382,8 +409,9 @@ async def touch_agent(request):
     await sb('POST','/rest/v1/agents',json={'id':agent_name(request),'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
 
 async def agent_job(id,status='processing'):
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'id','id':'eq.'+job_id(id),'status':'eq.'+status})
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'id,device_id','id':'eq.'+job_id(id),'status':'eq.'+status})
     if not rows: raise HTTPException(409,'이미 취소되었거나 처리 중이 아닌 작업입니다.')
+    return rows[0]
 
 @app.post('/api/agent/claim')
 async def claim(request:Request,_=Depends(agent)):
@@ -419,9 +447,9 @@ async def agent_progress(request:Request,id:str,body:Progress,_=Depends(agent)):
 
 @app.post('/api/agent/jobs/{id}/complete')
 async def agent_complete(request:Request,id:str,body:Complete,_=Depends(agent)):
-    await agent_job(id);await touch_agent(request)
+    job=await agent_job(id);await touch_agent(request)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'status':'ready','title':body.title,'artist':body.artist,'duration':body.duration,'source_codec':body.source_codec,'peaks':[max(0,min(100,v)) for v in body.peaks] if body.peaks else None,'stage':'전송 대기','progress':100,'ready_at':'now'})
-    await notify({'title':'저장 준비 완료','body':f'{body.title} · Tunely를 열면 보관함에 담아요.','tag':id})
+    await notify({'title':'저장 준비 완료','body':f'{body.title} · Tunely를 열면 보관함에 담아요.','tag':id},job.get('device_id'))
     return {'ok':True}
 
 @app.post('/api/agent/jobs/{id}/requeue')
@@ -436,9 +464,9 @@ async def agent_fail(request:Request,id:str,body:Fail,_=Depends(agent)):
     await agent_job(id);await touch_agent(request)
     await sb('PATCH','/rest/v1/jobs',params={'id':'eq.'+id,'status':'eq.processing'},json={'status':'failed','error':re.sub(r'\S*\?token=\S+','[URL]',body.error),'stage':None})
     await remove_files([id])
-    rows=await sb('GET','/rest/v1/jobs',params={'select':'title','id':'eq.'+id})
+    rows=await sb('GET','/rest/v1/jobs',params={'select':'title,device_id','id':'eq.'+id})
     title=(rows[0].get('title') if rows else None) or '곡'
-    await notify({'title':'저장 실패','body':f'{title} · 앱에서 다시 시도할 수 있어요.','tag':id})
+    await notify({'title':'저장 실패','body':f'{title} · 앱에서 다시 시도할 수 있어요.','tag':id},rows[0].get('device_id') if rows else None)
     return {'ok':True}
 
 UUID_RE=re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
@@ -492,17 +520,27 @@ async def cleanup(request:Request):
 # ---------------------------------------------------------------------------
 # Library backup: titles, artists and playlists only (never audio), so the
 # library can be re-requested after the phone loses its app data.
+PAGE=1000  # Supabase caps one response at max-rows (1000 by default)
+async def sb_pages(path,params):
+    out=[]
+    while True:
+        rows=await sb('GET',path,params={**params,'limit':str(PAGE),'offset':str(len(out))}) or []
+        out+=rows
+        if len(rows)<PAGE: return out
+
 @app.get('/api/library')
-async def library(token=Depends(auth)):
-    tracks=await sb('GET','/rest/v1/library_tracks',params={'select':'video_id,title,artist,duration,codec,trim_start,trim_end,added_at','order':'added_at.asc'})
-    playlists=await sb('GET','/rest/v1/library_playlists',params={'select':'id,name,tracks,updated_at','order':'updated_at.asc'})
+async def library(token=Depends(auth),dev=Depends(device),device:str|None=None):
+    if device is not None and device!='legacy' and not re.fullmatch(DEVICE_ID,device): raise HTTPException(400,'잘못된 기기 번호입니다.')
+    key='eq.'+(device if device is not None else backup_key(dev))
+    tracks=await sb_pages('/rest/v1/library_tracks',{'select':'video_id,title,artist,duration,codec,trim_start,trim_end,added_at','device_id':key,'order':'added_at.asc,video_id.asc'})
+    playlists=await sb_pages('/rest/v1/library_playlists',{'select':'id,name,tracks,updated_at','device_id':key,'order':'updated_at.asc,id.asc'})
     return {'tracks':tracks,'playlists':playlists}
 
 def in_list(values):
     return 'in.('+','.join('"'+v.replace('\\','\\\\').replace('"','\\"')+'"' for v in values)+')'
 
 @app.post('/api/library/sync')
-async def library_sync(body:LibSync,token=Depends(auth)):
+async def library_sync(body:LibSync,token=Depends(auth),dev=Depends(device)):
     rate('library:'+token,120)
     for t in body.delete_tracks:
         if not re.fullmatch(VIDEO_ID,t): raise HTTPException(400,'잘못된 곡 ID입니다.')
@@ -511,15 +549,73 @@ async def library_sync(body:LibSync,token=Depends(auth)):
     merge={'Prefer':'resolution=merge-duplicates'}
     # Only fields the client really sent are written (an omitted field keeps its stored value);
     # PostgREST needs identical keys per batch, so rows are grouped by their key set.
-    groups={}
+    key=backup_key(dev);groups={}
     for t in body.tracks:
-        row=t.model_dump(exclude_unset=True);groups.setdefault(tuple(sorted(row)),[]).append(row)
+        row={'device_id':key,**t.model_dump(exclude_unset=True)};groups.setdefault(tuple(sorted(row)),[]).append(row)
     for rows in groups.values(): await sb('POST','/rest/v1/library_tracks',json=rows,headers=merge)
-    if body.playlists: await sb('POST','/rest/v1/library_playlists',json=[p.model_dump() for p in body.playlists],headers=merge)
+    if body.playlists: await sb('POST','/rest/v1/library_playlists',json=[{'device_id':key,**p.model_dump()} for p in body.playlists],headers=merge)
     for i in range(0,len(body.delete_tracks),100):
-        await sb('DELETE','/rest/v1/library_tracks',params={'video_id':in_list(body.delete_tracks[i:i+100])})
+        await sb('DELETE','/rest/v1/library_tracks',params={'device_id':'eq.'+key,'video_id':in_list(body.delete_tracks[i:i+100])})
     for i in range(0,len(body.delete_playlists),100):
-        await sb('DELETE','/rest/v1/library_playlists',params={'id':in_list(body.delete_playlists[i:i+100])})
+        await sb('DELETE','/rest/v1/library_playlists',params={'device_id':'eq.'+key,'id':in_list(body.delete_playlists[i:i+100])})
+    return {'ok':True}
+
+# ---------------------------------------------------------------------------
+# Devices: one library per device. Listing, renaming, deleting and adopting (restore onto another device's library).
+class DeviceName(BaseModel):
+    name:str=Field(min_length=1,max_length=40)
+    @field_validator('name',mode='before')
+    @classmethod
+    def strip(cls,v): return v.strip() if isinstance(v,str) else v
+class Adopt(BaseModel): target:str
+
+def own_device(dev):
+    if dev is None: raise HTTPException(400,'기기 번호가 필요합니다.')
+    return dev
+
+@app.get('/api/devices')
+async def devices(token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    rows=await sb('GET','/rest/v1/devices',params={'select':'id,name,last_seen','order':'last_seen.desc'})
+    n=await sb('GET','/rest/v1/library_device_counts',params={'select':'device_id,tracks,playlists'}) or []
+    tracks={r['device_id']:r['tracks'] for r in n}
+    lists={r['device_id']:r['playlists'] for r in n}
+    out=[{'id':r['id'],'name':r['name'],'tracks':tracks.get(r['id'],0),'playlists':lists.get(r['id'],0),'last_seen':r['last_seen'],'current':r['id']==dev} for r in rows]
+    if tracks.get('legacy') or lists.get('legacy'):
+        out.append({'id':'legacy','name':'','tracks':tracks.get('legacy',0),'playlists':lists.get('legacy',0),'last_seen':None,'current':False})
+    return {'devices':out}
+
+@app.put('/api/devices/me')
+async def rename_device(body:DeviceName,token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    own_device(dev)
+    await sb('POST','/rest/v1/devices',json={'id':dev,'name':body.name},headers={'Prefer':'resolution=merge-duplicates'})
+    return {'id':dev,'name':body.name}
+
+@app.post('/api/devices/adopt')
+async def adopt_device(body:Adopt,token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    own_device(dev)
+    if not re.fullmatch(DEVICE_ID,body.target) or body.target==dev: raise HTTPException(400,'잘못된 기기 번호입니다.')
+    found=await sb('GET','/rest/v1/devices',params={'select':'id,name','id':'eq.'+body.target})
+    if not found: raise HTTPException(404,'기기를 찾을 수 없어요.')
+    # Only a fresh install (no backup of its own) may adopt; otherwise a second adopt would wipe the backup just adopted.
+    for t,col in (('library_tracks','video_id'),('library_playlists','id')):
+        if await sb('GET','/rest/v1/'+t,params={'select':col,'device_id':'eq.'+dev,'limit':'1'}): raise HTTPException(409,'이 기기에 이미 백업이 있어요.')
+    for t in ('jobs','push_subscriptions'):
+        await sb('PATCH','/rest/v1/'+t,params={'device_id':'eq.'+dev},json={'device_id':body.target})
+    for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.'+dev})
+    await sb('DELETE','/rest/v1/devices',params={'id':'eq.'+dev})
+    await sb('PATCH','/rest/v1/devices',params={'id':'eq.'+body.target},json={'last_seen':'now'})
+    return {'id':body.target,'name':found[0]['name']}
+
+@app.delete('/api/devices/{id}')
+async def delete_device(id:str,token=Depends(auth),dev=Depends(device)):
+    rate('devices:'+token,30)
+    if id!='legacy' and not re.fullmatch(DEVICE_ID,id): raise HTTPException(400,'잘못된 기기 번호입니다.')
+    if id==dev: raise HTTPException(409,'지금 쓰는 기기는 삭제할 수 없어요.')
+    for t in ('library_tracks','library_playlists'): await sb('DELETE','/rest/v1/'+t,params={'device_id':'eq.'+id})
+    await sb('DELETE','/rest/v1/devices',params={'id':'eq.'+id})
     return {'ok':True}
 
 # ---------------------------------------------------------------------------
@@ -542,10 +638,10 @@ async def push_key(token=Depends(auth)):
     return {'key':push_ready().public_key()}
 
 @app.post('/api/push/subscribe')
-async def push_subscribe(body:PushSub,token=Depends(auth)):
+async def push_subscribe(body:PushSub,token=Depends(auth),dev=Depends(device)):
     push=push_ready()
     if not push.allowed_endpoint(body.endpoint): raise HTTPException(400,'지원하지 않는 알림 주소입니다.')
-    await sb('POST','/rest/v1/push_subscriptions',json={'endpoint':body.endpoint,'p256dh':body.keys.p256dh,'auth':body.keys.auth},headers={'Prefer':'resolution=merge-duplicates'})
+    await sb('POST','/rest/v1/push_subscriptions',json={'endpoint':body.endpoint,'p256dh':body.keys.p256dh,'auth':body.keys.auth,'device_id':dev},headers={'Prefer':'resolution=merge-duplicates'})
     return {'ok':True}
 
 @app.post('/api/push/unsubscribe')
@@ -554,18 +650,18 @@ async def push_unsubscribe(body:PushEndpoint,token=Depends(auth)):
     return {'ok':True}
 
 @app.post('/api/push/test')
-async def push_test(token=Depends(auth)):
+async def push_test(token=Depends(auth),dev=Depends(device)):
     rate('push:'+token,5)
-    sent=await notify({'title':'Tunely 알림','body':'알림이 잘 도착했어요.','tag':'test'})
+    sent=await notify({'title':'Tunely 알림','body':'알림이 잘 도착했어요.','tag':'test'},dev)
     if not sent: raise HTTPException(404,'알림을 받을 기기가 없습니다. 이 기기에서 알림을 다시 켜 주세요.')
     return {'sent':sent}
 
-async def notify(message):
-    """Send to every subscription; never fails the caller. Expired subscriptions are removed."""
+async def notify(message,device:str|None=None):
+    """Send to the device's subscriptions (every one without a device); never fails the caller. Expired subscriptions are removed."""
     try:
         from backend import push
         if not push.configured(): return 0
-        subs=await sb('GET','/rest/v1/push_subscriptions',params={'select':'endpoint,p256dh,auth'})
+        subs=await sb('GET','/rest/v1/push_subscriptions',params={'select':'endpoint,p256dh,auth',**({'device_id':'eq.'+device} if device else {})})
         subject=os.getenv('APP_ORIGIN') or 'https://tunely-play.vercel.app'
         import httpx
         sent=0

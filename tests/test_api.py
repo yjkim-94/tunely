@@ -162,7 +162,7 @@ class SecurityTests(unittest.TestCase):
   self.sign_in();fake=FakeSupabase(existing=[{'video_id':'QfzmglQwSCk','title':'Song','artist':'A','duration':200,'source_codec':'aac'}])
   with patch('api.index.sb',fake):self.assertEqual(self.c.post(f'/api/jobs/{JOB}/received',json={}).status_code,200)
   ins=[c for c in fake.calls if c[:2]==('POST','/rest/v1/library_tracks')][0]
-  self.assertEqual(ins[2]['json'],{'video_id':'QfzmglQwSCk','title':'Song','artist':'A','duration':200,'codec':'aac'})
+  self.assertEqual(ins[2]['json'],{'device_id':'legacy','video_id':'QfzmglQwSCk','title':'Song','artist':'A','duration':200,'codec':'aac'})
   self.assertEqual(ins[2]['headers'],{'Prefer':'resolution=ignore-duplicates'})
  def test_library_sync_and_fetch(self):
   self.sign_in();fake=FakeSupabase(existing=[{'video_id':'QfzmglQwSCk','title':'t','artist':'a','duration':1,'codec':None}])
@@ -176,7 +176,7 @@ class SecurityTests(unittest.TestCase):
   calls=[c[:2] for c in fake.calls]
   self.assertIn(('POST','/rest/v1/library_tracks'),calls);self.assertIn(('POST','/rest/v1/library_playlists'),calls)
   dels=[c[2]['params'] for c in fake.calls if c[0]=='DELETE']
-  self.assertIn({'video_id':'in.("AAAAAAAAAAA")'},dels);self.assertIn({'id':'in.("pl-2")'},dels)
+  self.assertIn({'device_id':'eq.legacy','video_id':'in.("AAAAAAAAAAA")'},dels);self.assertIn({'device_id':'eq.legacy','id':'in.("pl-2")'},dels)
  def test_library_requires_login_and_allows_large_sync(self):
   self.assertEqual(self.c.get('/api/library').status_code,401)
   self.sign_in();big={'tracks':[{'video_id':'QfzmglQwSCk','title':'x'*290,'artist':'y'*190,'duration':1} for _ in range(300)]}

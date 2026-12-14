@@ -158,7 +158,39 @@ async function mockApi(ctx, { loggedIn }) {
         : json({ detail: "로그인이 필요합니다." }, 401);
     if (p === "jobs") return json({ jobs, agent: { online: true } });
     if (p === "search") return json(results);
-    if (p === "library") return json({ tracks: [] });
+    if (p === "library") return json({ tracks: [], playlists: [] });
+    if (p === "devices")
+      return json({
+        devices: [
+          {
+            id: "AAAAAAAAAAAAAAAAAAAAAA",
+            name: "iPhone",
+            tracks: 8,
+            playlists: 2,
+            last_seen: new Date().toISOString(),
+            current: true,
+          },
+          {
+            id: "BBBBBBBBBBBBBBBBBBBBBB",
+            name: "iPad",
+            tracks: 120,
+            playlists: 5,
+            last_seen: new Date(Date.now() - 2 * 86400000).toISOString(),
+            current: false,
+          },
+          {
+            id: "legacy",
+            name: "",
+            tracks: 42,
+            playlists: 1,
+            last_seen: null,
+            current: false,
+          },
+        ],
+      });
+    if (p === "devices/me") return json({ ok: true });
+    if (p === "devices/adopt")
+      return json({ id: "BBBBBBBBBBBBBBBBBBBBBB", name: "iPad" });
     if (p === "health") return json({ ok: true });
     return json({ ok: true });
   });
@@ -285,6 +317,11 @@ async function open(theme, opts) {
     serviceWorkers: "block",
     reducedMotion: "reduce",
   });
+  // The name sheet opens on first launch; the regular shots start from a named device.
+  if (opts.named !== false)
+    await ctx.addInitScript(() =>
+      localStorage.setItem("tunely-device-name", "iPhone"),
+    );
   await mockApi(ctx, { loggedIn: opts.loggedIn !== false });
   const page = await ctx.newPage();
   page.on("pageerror", (e) => console.log("pageerror:", e.message));

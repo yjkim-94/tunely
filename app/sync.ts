@@ -6,6 +6,8 @@
  * `flushLibrary()` sends the current state of those items and clears them on success.
  */
 import { db, toMeta, type Meta } from "./db";
+import { deviceId } from "./device";
+import { initKey } from "./lib/device";
 import {
   bumpSeq,
   decideSync,
@@ -38,7 +40,6 @@ const BATCH_BYTES = 400_000;
 // and the measured duration are intentionally ignored: duration is re-measured on the phone and
 // restored songs get theirs from YouTube, so it never needs its own backup trigger.
 const DIRTY = "tunely-sync-dirty";
-const INIT = "tunely-sync-init-v1";
 const LAST = "tunely-sync-at";
 // Only YouTube tracks can be restored; files imported in older versions are skipped.
 const VIDEO = /^[A-Za-z0-9_-]{11}$/;
@@ -117,8 +118,9 @@ export function syncStatus() {
 
 /** First run after this feature ships: back up everything already on the phone. */
 export async function initialBackup() {
+  const init = initKey(deviceId());
   try {
-    if (localStorage.getItem(INIT)) return;
+    if (localStorage.getItem(init)) return;
   } catch {
     return;
   }
@@ -129,9 +131,24 @@ export async function initialBackup() {
     d.p[String(p)] = "up";
   save(d);
   try {
-    localStorage.setItem(INIT, "1");
+    localStorage.setItem(init, "1");
   } catch {}
   changed();
+}
+
+/**
+ * After adopting another device's id: nothing local is pending, the new id counts as already
+ * backed up (its library is restored from the server), and "last synced" starts over.
+ * Call after `setDeviceId`.
+ */
+export function resetForAdopt() {
+  for (const k of Object.keys(seq)) delete seq[k];
+  try {
+    localStorage.removeItem(DIRTY);
+    localStorage.setItem(initKey(deviceId()), "1");
+    localStorage.removeItem(LAST);
+  } catch {}
+  listeners.forEach((fn) => fn());
 }
 
 const toRow = (id: string, t: Meta) => ({

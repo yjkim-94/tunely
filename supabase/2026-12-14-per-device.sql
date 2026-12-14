@@ -1,0 +1,79 @@
+-- 기기별 보관함 분리. Supabase SQL 편집기에서 한 번 실행합니다(다시 실행해도 안전).
+
+-- 1) 기기 목록
+create table if not exists devices (
+  id         text primary key,
+  name       text not null default '',
+  created_at timestamptz not null default now(),
+  last_seen  timestamptz not null default now()
+);
+alter table devices enable row level security;
+
+-- 2) 보관함 백업: 기기 번호 추가. 기존 행은 'legacy'로 남는다.
+alter table library_tracks    add column if not exists device_id text not null default 'legacy';
+alter table library_playlists add column if not exists device_id text not null default 'legacy';
+
+-- 기존 기본 키를 이름과 상관없이 찾아 지우고 (device_id, ...)로 다시 건다.
+do $$
+declare
+  r record;
+begin
+  for r in
+    select c.conrelid::regclass as tbl, c.conname
+    from pg_constraint c
+    where c.contype = 'p'
+      and c.conrelid in ('public.library_tracks'::regclass, 'public.library_playlists'::regclass)
+      and not exists (
+        select 1 from pg_attribute a
+        where a.attrelid = c.conrelid and a.attnum = any (c.conkey) and a.attname = 'device_id'
+      )
+  loop
+    execute format('alter table %s drop constraint %I', r.tbl, r.conname);
+  end loop;
+
+  if not exists (
+    select 1 from pg_constraint
+    where contype = 'p' and conrelid = 'public.library_tracks'::regclass
+  ) then
+    alter table public.library_tracks add primary key (device_id, video_id);
+  end if;
+
+  if not exists (
+    select 1 from pg_constraint
+    where contype = 'p' and conrelid = 'public.library_playlists'::regclass
+  ) then
+    alter table public.library_playlists add primary key (device_id, id);
+  end if;
+end $$;
+
+-- 3) 대기열·푸시 알림: 기기 번호(NULL = 예전 요청/공용)
+alter table jobs               add column if not exists device_id text;
+alter table push_subscriptions add column if not exists device_id text;
+create index if not exists jobs_device_id_idx on jobs (device_id);
+
+-- The existing one-active-request-per-song index becomes one per song *per device*, so two
+-- devices can ask for the same song. Requests without a device (old app versions) still share
+-- one slot ('' for NULL), as before.
+create unique index if not exists jobs_active_video_device on jobs (coalesce(device_id, ''), video_id)
+  where status in ('queued', 'processing', 'ready');
+drop index if exists jobs_active_video;
+
+-- 4) 기기별 곡·재생목록 수 (GET /api/devices용). PostgREST 1000행 제한을 피하려고 DB에서 센다.
+-- security_invoker: 보기를 부르는 사람의 권한(RLS)이 기본 표와 똑같이 적용된다.
+create or replace view library_device_counts with (security_invoker = true) as
+select coalesce(t.device_id, p.device_id) as device_id,
+       coalesce(t.n, 0)::int as tracks,
+       coalesce(p.n, 0)::int as playlists
+from (select device_id, count(*) as n from library_tracks group by device_id) t
+full outer join (select device_id, count(*) as n from library_playlists group by device_id) p
+  on p.device_id = t.device_id;
+
+do $$
+begin
+  if exists (select 1 from pg_roles where rolname = 'anon') then
+    revoke all on library_device_counts from anon;
+  end if;
+  if exists (select 1 from pg_roles where rolname = 'authenticated') then
+    revoke all on library_device_counts from authenticated;
+  end if;
+end $$;
