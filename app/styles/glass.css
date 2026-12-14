@@ -41,6 +41,22 @@
   );
 }
 
+/* selected-tab pill inside the tab bar (DESIGN.md §6.1) */
+:root {
+  --glass-pill-bg: rgba(255, 255, 255, 0.72);
+  --glass-pill-shadow: 0 1px 4px rgba(10, 14, 30, 0.16);
+}
+:root[data-theme="night"] {
+  --glass-pill-bg: rgba(255, 255, 255, 0.16);
+  --glass-pill-shadow: none;
+}
+@media (prefers-color-scheme: dark) {
+  :root[data-theme="auto"] {
+    --glass-pill-bg: rgba(255, 255, 255, 0.16);
+    --glass-pill-shadow: none;
+  }
+}
+
 /* light glass: bottom tab bar (light theme). Text --text. */
 .glass-light {
   background: rgba(250, 250, 248, 0.62);

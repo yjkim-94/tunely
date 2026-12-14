@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
-import { DEFAULT_LOOK, EARLY_LOOK_SCRIPT } from "./look-config";
+import { DEFAULT_LOOK, EARLY_LOOK_SCRIPT, THEME_COLOR } from "./look-config";
 export const metadata: Metadata = {
   title: "Tunely · 나만의 음악",
   description: "찾고, 담고, 어디서나 들어요.",
@@ -18,7 +18,7 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: "#f4f4f2",
+  themeColor: THEME_COLOR.light,
 };
 export default function RootLayout({
   children,
@@ -26,11 +26,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }) {
   return (
-    <html
-      lang="ko"
-      data-theme={DEFAULT_LOOK.theme}
-      suppressHydrationWarning
-    >
+    <html lang="ko" data-theme={DEFAULT_LOOK.theme} suppressHydrationWarning>
       <head>
         {/* Applies the saved 꾸미기 settings before the first paint (no flash). */}
         <script dangerouslySetInnerHTML={{ __html: EARLY_LOOK_SCRIPT }} />

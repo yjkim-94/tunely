@@ -30,13 +30,7 @@ import {
   RotateCw,
   GripVertical,
 } from "./icons";
-import {
-  THEMES,
-  applyLook,
-  getLook,
-  setLook,
-  useLook,
-} from "./look";
+import { THEMES, applyLook, getLook, setLook, useLook } from "./look";
 import {
   cleanOrphanParts,
   db,
@@ -2879,7 +2873,9 @@ export default function Home() {
                             </span>
                           )}
                           {!!t.duration && (
-                            <span className="result-time">{fmt(t.duration)}</span>
+                            <span className="result-time">
+                              {fmt(t.duration)}
+                            </span>
                           )}
                         </>
                       );
@@ -2894,7 +2890,9 @@ export default function Home() {
                               aria-pressed={on}
                               onClick={() =>
                                 setPicked((s) =>
-                                  on ? s.filter((id) => id !== t.id) : [...s, t.id],
+                                  on
+                                    ? s.filter((id) => id !== t.id)
+                                    : [...s, t.id],
                                 )
                               }
                               aria-label={`${t.title} 선택`}
@@ -3046,249 +3044,254 @@ export default function Home() {
               </div>
               <section className="settings-section" aria-labelledby="set-look">
                 <h2 id="set-look">화면</h2>
-              <div className="settings-card">
-                <h3>꾸미기</h3>
-                <p>이 기기에만 저장돼요. 바로 바뀝니다.</p>
-                <div className="look-group" role="group" aria-label="화면">
-                  <b>화면</b>
-                  <div className="look-options">
-                    {THEMES.map(([id, label]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        aria-pressed={look.theme === id}
-                        onClick={() => setLook({ theme: id })}
-                      >
-                        {label}
-                      </button>
-                    ))}
+                <div className="settings-card">
+                  <h3>꾸미기</h3>
+                  <p>이 기기에만 저장돼요. 바로 바뀝니다.</p>
+                  <div className="look-group" role="group" aria-label="화면">
+                    <b>화면</b>
+                    <div className="look-options">
+                      {THEMES.map(([id, label]) => (
+                        <button
+                          key={id}
+                          type="button"
+                          aria-pressed={look.theme === id}
+                          onClick={() => setLook({ theme: id })}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
-              </div>
               </section>
               <section className="settings-section" aria-labelledby="set-store">
                 <h2 id="set-store">저장과 백업</h2>
-              <div className="settings-card">
-                <HardDrive size={22} />
-                <h3>기기 저장 공간</h3>
-                <p>
-                  오디오 {bytes(tracks.reduce((n, t) => n + trackSize(t), 0))} ·{" "}
-                  {tracks.length}곡
-                </p>
-                <div className="storage-bar">
-                  <span
-                    style={{
-                      width: storage.quota
-                        ? Math.min((storage.usage / storage.quota) * 100, 100) +
-                          "%"
-                        : "0%",
-                    }}
-                  />
-                </div>
-                <small>
-                  웹 저장소 {bytes(storage.usage)} / {bytes(storage.quota)} ·
-                  기기 전체 용량과 다를 수 있어요.
-                </small>
-                <div className="setting-row">
-                  <div>
-                    <b>저장소 자동 정리 보호</b>
-                    <small>
-                      {persistent
-                        ? "영구 저장이 허용되어 있어요."
-                        : persistent === false
-                          ? "현재 영구 저장이 허용되지 않았어요."
-                          : "이 브라우저에서 지원 여부를 확인하지 못했어요."}
-                    </small>
+                <div className="settings-card">
+                  <HardDrive size={22} />
+                  <h3>기기 저장 공간</h3>
+                  <p>
+                    오디오 {bytes(tracks.reduce((n, t) => n + trackSize(t), 0))}{" "}
+                    · {tracks.length}곡
+                  </p>
+                  <div className="storage-bar">
+                    <span
+                      style={{
+                        width: storage.quota
+                          ? Math.min(
+                              (storage.usage / storage.quota) * 100,
+                              100,
+                            ) + "%"
+                          : "0%",
+                      }}
+                    />
                   </div>
-                  <button
-                    className="secondary"
-                    onClick={async () => {
-                      try {
-                        if (navigator.storage?.persist) {
-                          const ok = await navigator.storage.persist();
-                          setPersistent(ok);
-                          setNotice(
-                            ok
-                              ? "영구 저장이 허용되었습니다."
-                              : "브라우저가 허용하지 않았습니다. 홈 화면에 설치 후 다시 시도해 주세요.",
-                          );
-                        } else
-                          setNotice(
-                            "이 브라우저는 영구 저장 요청을 지원하지 않습니다.",
-                          );
-                      } catch (e) {
-                        setNotice(errorText(e));
-                      }
-                    }}
-                  >
-                    보호 요청
-                  </button>
+                  <small>
+                    웹 저장소 {bytes(storage.usage)} / {bytes(storage.quota)} ·
+                    기기 전체 용량과 다를 수 있어요.
+                  </small>
+                  <div className="setting-row">
+                    <div>
+                      <b>저장소 자동 정리 보호</b>
+                      <small>
+                        {persistent
+                          ? "영구 저장이 허용되어 있어요."
+                          : persistent === false
+                            ? "현재 영구 저장이 허용되지 않았어요."
+                            : "이 브라우저에서 지원 여부를 확인하지 못했어요."}
+                      </small>
+                    </div>
+                    <button
+                      className="secondary"
+                      onClick={async () => {
+                        try {
+                          if (navigator.storage?.persist) {
+                            const ok = await navigator.storage.persist();
+                            setPersistent(ok);
+                            setNotice(
+                              ok
+                                ? "영구 저장이 허용되었습니다."
+                                : "브라우저가 허용하지 않았습니다. 홈 화면에 설치 후 다시 시도해 주세요.",
+                            );
+                          } else
+                            setNotice(
+                              "이 브라우저는 영구 저장 요청을 지원하지 않습니다.",
+                            );
+                        } catch (e) {
+                          setNotice(errorText(e));
+                        }
+                      }}
+                    >
+                      보호 요청
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="settings-card">
-                <h3>보관함 백업</h3>
-                <p>
-                  곡 제목·아티스트와 재생목록만 서버에 백업해요. 음원은 백업하지
-                  않아요.
-                </p>
-                <small>
-                  {syncInfo.error
-                    ? `백업을 서버가 받아 주지 않아요 (오류 ${syncInfo.error}). 앱을 최신으로 업데이트해 주세요.`
-                    : syncInfo.pending
-                      ? `서버에 반영할 변경 ${syncInfo.pending}건 · 연결되면 자동으로 보내요`
-                      : syncInfo.lastSync
-                        ? `마지막 백업 ${new Date(syncInfo.lastSync).toLocaleString("ko-KR")}`
-                        : "아직 백업하지 않았어요."}
-                </small>
-                <div className="setting-actions">
-                  <button
-                    className="secondary"
-                    disabled={restoreBusy || offline}
-                    onClick={() => void openRestore()}
-                  >
-                    {restoreBusy ? (
-                      <LoaderCircle className="spin" size={15} />
-                    ) : (
-                      <ArrowDownToLine size={15} />
-                    )}
-                    보관함 복구
-                  </button>
+                <div className="settings-card">
+                  <h3>보관함 백업</h3>
+                  <p>
+                    곡 제목·아티스트와 재생목록만 서버에 백업해요. 음원은
+                    백업하지 않아요.
+                  </p>
+                  <small>
+                    {syncInfo.error
+                      ? `백업을 서버가 받아 주지 않아요 (오류 ${syncInfo.error}). 앱을 최신으로 업데이트해 주세요.`
+                      : syncInfo.pending
+                        ? `서버에 반영할 변경 ${syncInfo.pending}건 · 연결되면 자동으로 보내요`
+                        : syncInfo.lastSync
+                          ? `마지막 백업 ${new Date(syncInfo.lastSync).toLocaleString("ko-KR")}`
+                          : "아직 백업하지 않았어요."}
+                  </small>
+                  <div className="setting-actions">
+                    <button
+                      className="secondary"
+                      disabled={restoreBusy || offline}
+                      onClick={() => void openRestore()}
+                    >
+                      {restoreBusy ? (
+                        <LoaderCircle className="spin" size={15} />
+                      ) : (
+                        <ArrowDownToLine size={15} />
+                      )}
+                      보관함 복구
+                    </button>
+                  </div>
                 </div>
-              </div>
               </section>
               <section className="settings-section" aria-labelledby="set-push">
                 <h2 id="set-push">알림</h2>
-              <div className="settings-card">
-                <h3>알림</h3>
-                <p>PC가 곡을 준비하거나 저장에 실패하면 알림을 보내요.</p>
-                <small>
-                  {pushState === "unsupported"
-                    ? "홈 화면에 추가한 Tunely(iOS 16.4 이상)에서만 켤 수 있어요."
-                    : pushState === "denied"
-                      ? "알림이 차단되어 있어요. iPhone 설정 > 알림 > Tunely에서 허용해 주세요."
-                      : pushState === "on"
-                        ? "이 기기에서 알림을 받고 있어요."
-                        : "꺼져 있어요."}
-                </small>
-                {pushState !== "unsupported" && pushState !== "denied" && (
-                  <div className="setting-actions">
-                    {pushState === "on" ? (
-                      <>
+                <div className="settings-card">
+                  <h3>알림</h3>
+                  <p>PC가 곡을 준비하거나 저장에 실패하면 알림을 보내요.</p>
+                  <small>
+                    {pushState === "unsupported"
+                      ? "홈 화면에 추가한 Tunely(iOS 16.4 이상)에서만 켤 수 있어요."
+                      : pushState === "denied"
+                        ? "알림이 차단되어 있어요. iPhone 설정 > 알림 > Tunely에서 허용해 주세요."
+                        : pushState === "on"
+                          ? "이 기기에서 알림을 받고 있어요."
+                          : "꺼져 있어요."}
+                  </small>
+                  {pushState !== "unsupported" && pushState !== "denied" && (
+                    <div className="setting-actions">
+                      {pushState === "on" ? (
+                        <>
+                          <button
+                            className="secondary"
+                            disabled={offline}
+                            onClick={() =>
+                              void api("push/test", {})
+                                .then(() =>
+                                  setNotice("테스트 알림을 보냈어요."),
+                                )
+                                .catch((e) => setNotice(errorText(e)))
+                            }
+                          >
+                            테스트 알림
+                          </button>
+                          <button
+                            className="text-button"
+                            onClick={() => void disablePush()}
+                          >
+                            알림 끄기
+                          </button>
+                        </>
+                      ) : (
                         <button
                           className="secondary"
-                          disabled={offline}
-                          onClick={() =>
-                            void api("push/test", {})
-                              .then(() => setNotice("테스트 알림을 보냈어요."))
-                              .catch((e) => setNotice(errorText(e)))
-                          }
+                          disabled={pushState === "busy" || offline}
+                          onClick={() => void enablePush()}
                         >
-                          테스트 알림
+                          {pushState === "busy" ? (
+                            <LoaderCircle className="spin" size={15} />
+                          ) : null}
+                          알림 켜기
                         </button>
-                        <button
-                          className="text-button"
-                          onClick={() => void disablePush()}
-                        >
-                          알림 끄기
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        className="secondary"
-                        disabled={pushState === "busy" || offline}
-                        onClick={() => void enablePush()}
-                      >
-                        {pushState === "busy" ? (
-                          <LoaderCircle className="spin" size={15} />
-                        ) : null}
-                        알림 켜기
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </section>
               <section className="settings-section" aria-labelledby="set-acct">
                 <h2 id="set-acct">계정과 연결</h2>
-              <div className="settings-card">
-                <h3>로그인 및 연결</h3>
-                <p>
-                  로그인 만료:{" "}
-                  {new Date(expires * 1000).toLocaleDateString("ko-KR")}
-                </p>
-                <div className="setting-actions">
-                  <button
-                    className="secondary"
-                    onClick={async () => {
-                      try {
-                        const r = await api("health");
-                        const d = await r.json();
-                        if (d.storage === false)
-                          return setHealth(
-                            "서버 저장소(Supabase)에 연결할 수 없어요. 잠시 후 다시 확인해 주세요.",
+                <div className="settings-card">
+                  <h3>로그인 및 연결</h3>
+                  <p>
+                    로그인 만료:{" "}
+                    {new Date(expires * 1000).toLocaleDateString("ko-KR")}
+                  </p>
+                  <div className="setting-actions">
+                    <button
+                      className="secondary"
+                      onClick={async () => {
+                        try {
+                          const r = await api("health");
+                          const d = await r.json();
+                          if (d.storage === false)
+                            return setHealth(
+                              "서버 저장소(Supabase)에 연결할 수 없어요. 잠시 후 다시 확인해 주세요.",
+                            );
+                          setHealth(
+                            `서버 연결됨 · yt-dlp ${d.yt_dlp} · PC 에이전트 ${d.agent_online ? "연결됨" : "꺼짐"}`,
                           );
-                        setHealth(
-                          `서버 연결됨 · yt-dlp ${d.yt_dlp} · PC 에이전트 ${d.agent_online ? "연결됨" : "꺼짐"}`,
-                        );
-                      } catch (e) {
-                        setHealth(errorText(e));
-                      }
-                    }}
-                  >
-                    서버 연결 확인
-                  </button>
-                  <button
-                    className="secondary"
-                    onClick={async () => {
-                      try {
-                        await api("auth/logout", {});
-                      } catch {
-                        setNotice(
-                          "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
-                        );
-                        return;
-                      }
-                      audio.current?.pause();
-                      abort.current?.abort();
-                      searchAbort.current?.abort();
-                      await setSetting("session-expiry", 0);
-                      setAuth(false);
-                    }}
-                  >
-                    <LogOut size={15} />
-                    로그아웃
-                  </button>
+                        } catch (e) {
+                          setHealth(errorText(e));
+                        }
+                      }}
+                    >
+                      서버 연결 확인
+                    </button>
+                    <button
+                      className="secondary"
+                      onClick={async () => {
+                        try {
+                          await api("auth/logout", {});
+                        } catch {
+                          setNotice(
+                            "서버 로그아웃에 실패했습니다. 연결 후 다시 시도해 주세요.",
+                          );
+                          return;
+                        }
+                        audio.current?.pause();
+                        abort.current?.abort();
+                        searchAbort.current?.abort();
+                        await setSetting("session-expiry", 0);
+                        setAuth(false);
+                      }}
+                    >
+                      <LogOut size={15} />
+                      로그아웃
+                    </button>
+                  </div>
+                  {health && <small className="health">{health}</small>}
                 </div>
-                {health && <small className="health">{health}</small>}
-              </div>
               </section>
               <section className="settings-section" aria-labelledby="set-info">
                 <h2 id="set-info">정보</h2>
-              <div className="settings-card warning-card">
-                <h3>보관에 관한 안내</h3>
-                <p>
-                  iOS 저장 공간 정리, 앱·웹 데이터 삭제 시 음악과 재생목록이
-                  사라질 수 있습니다. 영구 저장이 허용되어도 사용자의 삭제까지
-                  막을 수는 없습니다. 원본 오디오는 별도로 보관해 주세요.
-                </p>
-                <small>Tunely {VERSION} · 개인용 MVP</small>
-                {updateReady && (
-                  <button className="text-button" onClick={applyUpdate}>
-                    새 버전 적용하고 다시 열기
-                  </button>
-                )}
-              </div>
-              <div className="settings-card">
-                <h3>iPhone에 설치하기</h3>
-                <p>
-                  Safari에서 공유 버튼 → ‘홈 화면에 추가’를 선택하세요.
-                  <br />
-                  저장된 음악은 설치한 Tunely에서 오프라인으로 재생할 수 있어요.
-                </p>
-                <small>
-                  잠금 화면의 곡 전환은 iOS 버전에 따라 다를 수 있어요.
-                </small>
-              </div>
+                <div className="settings-card warning-card">
+                  <h3>보관에 관한 안내</h3>
+                  <p>
+                    iOS 저장 공간 정리, 앱·웹 데이터 삭제 시 음악과 재생목록이
+                    사라질 수 있습니다. 영구 저장이 허용되어도 사용자의 삭제까지
+                    막을 수는 없습니다. 원본 오디오는 별도로 보관해 주세요.
+                  </p>
+                  <small>Tunely {VERSION} · 개인용 MVP</small>
+                  {updateReady && (
+                    <button className="text-button" onClick={applyUpdate}>
+                      새 버전 적용하고 다시 열기
+                    </button>
+                  )}
+                </div>
+                <div className="settings-card">
+                  <h3>iPhone에 설치하기</h3>
+                  <p>
+                    Safari에서 공유 버튼 → ‘홈 화면에 추가’를 선택하세요.
+                    <br />
+                    저장된 음악은 설치한 Tunely에서 오프라인으로 재생할 수
+                    있어요.
+                  </p>
+                  <small>
+                    잠금 화면의 곡 전환은 iOS 버전에 따라 다를 수 있어요.
+                  </small>
+                </div>
               </section>
             </>
           )}
@@ -3757,15 +3760,13 @@ export default function Home() {
               <button
                 className="pill glass glass-clear"
                 onClick={() =>
-                  sheetRef.current
-                    ?.querySelector(".up-next")
-                    ?.scrollIntoView({
-                      behavior: matchMedia("(prefers-reduced-motion: reduce)")
-                        .matches
-                        ? "auto"
-                        : "smooth",
-                      block: "start",
-                    })
+                  sheetRef.current?.querySelector(".up-next")?.scrollIntoView({
+                    behavior: matchMedia("(prefers-reduced-motion: reduce)")
+                      .matches
+                      ? "auto"
+                      : "smooth",
+                    block: "start",
+                  })
                 }
               >
                 <span className="glass-rim" aria-hidden="true" />

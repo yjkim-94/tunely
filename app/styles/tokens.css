@@ -81,8 +81,7 @@
   --danger: #ff8f80;
   --success: #7fd18b;
   --warning: #f2b84b;
-  --shadow-float:
-    0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
   color-scheme: dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -103,48 +102,4 @@
       0 12px 32px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.4);
     color-scheme: dark;
   }
-}
-
-/*
- * ---------- TEMPORARY aliases (removed in plan Task 9) ----------
- * Old paper-notebook names mapped onto the new tokens so screens that are not restyled
- * yet still render. New code must not use these.
- */
-:root {
-  --desk: var(--bg);
-  --paper: var(--surface);
-  --paper-2: var(--surface-2);
-  --polaroid: var(--surface);
-  --rule: var(--line-color);
-  --margin: transparent;
-  --ink-soft: var(--text-2);
-  --on-desk: var(--text);
-  --on-desk-soft: var(--text-2);
-  --shadow: transparent;
-  --tape: transparent;
-  --lamp: none;
-  --tab-yellow: var(--surface-2);
-  --tab-sky: var(--surface-2);
-  --tab-pink: var(--surface-2);
-  --tab-mint: var(--success);
-  --tab-orange: var(--surface-2);
-  --accent: var(--ink);
-  --accent-ink: var(--ink-on);
-  --accent-text: var(--text);
-  --font-title: var(--font-body);
-  --title-weight: 700;
-  --title-scale: 1;
-  --radius-xs: 6px;
-  --radius-sm: var(--r-sm);
-  --radius-md: var(--r-md);
-  --radius-tab: var(--r-sm);
-  --radius-pill: var(--r-pill);
-  --line: 1px solid var(--line-color);
-  --line-thin: 1px solid var(--line-color);
-  --line-heavy: 0 solid transparent;
-  --line-dashed: 1px dashed var(--line-color);
-  --line-dotted: 1px solid var(--line-color);
-  --shadow-sm: none;
-  --shadow-md: none;
-  --shadow-lg: var(--shadow-float);
 }
