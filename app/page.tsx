@@ -85,6 +85,7 @@ import { SeekBar } from "./seekbar";
 import { PlayerControls } from "./controls";
 import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
+import { deviceId } from "./device";
 import { sampleTint, tintStyle, useTint } from "./tint";
 
 if (typeof window !== "undefined") installSyncHooks();
@@ -250,8 +251,12 @@ async function api(
     credentials: "same-origin",
     headers:
       body === undefined
-        ? { "X-App-Version": BUILD_ID }
-        : { "Content-Type": "application/json", "X-App-Version": BUILD_ID },
+        ? { "X-App-Version": BUILD_ID, "X-Device-Id": deviceId() }
+        : {
+            "Content-Type": "application/json",
+            "X-App-Version": BUILD_ID,
+            "X-Device-Id": deviceId(),
+          },
     body: body === undefined ? undefined : JSON.stringify(body),
     signal: signal ?? AbortSignal.timeout(12000),
   });
