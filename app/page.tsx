@@ -3506,7 +3506,8 @@ export default function Home() {
         }}
       />
       {current && (
-        <div className="mini-player">
+        <div className="mini-player glass glass-tint">
+          <span className="glass-rim" aria-hidden="true" />
           <button className="now-playing" onClick={() => setExpanded(true)}>
             <Cover track={current} />
             <span>
@@ -3590,7 +3591,7 @@ export default function Home() {
         })}
       </nav>
       {expanded && current && (
-        <div className="modal-backdrop">
+        <div className="modal-backdrop full-backdrop">
           <section
             ref={sheetRef}
             className="full-player"
@@ -3602,71 +3603,81 @@ export default function Home() {
             aria-modal="true"
             aria-label="오디오 플레이어"
           >
-            <span className="grabber" aria-hidden="true" />
-            <div className="modal-heading">
-              <button
-                className="icon"
-                aria-label="플레이어 닫기"
-                onClick={() => setExpanded(false)}
-              >
-                <ChevronDown />
-              </button>
-              <span className="eyebrow">NOW PLAYING</span>
-              <button
-                className="icon"
-                aria-label="음악 정보 수정"
-                onClick={() => setEdit({ ...current })}
-              >
-                <MoreHorizontal />
-              </button>
+            <div className="fp-hero">
+              <Cover track={current} large />
+              <span className="grabber" aria-hidden="true" />
+              <div className="fp-top">
+                <button
+                  className="icon glass glass-clear"
+                  aria-label="플레이어 닫기"
+                  onClick={() => setExpanded(false)}
+                >
+                  <span className="glass-rim" aria-hidden="true" />
+                  <ChevronDown />
+                </button>
+                <span className="fp-label">지금 재생 중</span>
+                <button
+                  className="icon glass glass-clear"
+                  aria-label="음악 정보 수정"
+                  onClick={() => setEdit({ ...current })}
+                >
+                  <span className="glass-rim" aria-hidden="true" />
+                  <MoreHorizontal />
+                </button>
+              </div>
             </div>
-            <Cover track={current} large />
-            <h2>{current.title}</h2>
-            <p>{current.artist}</p>
-            <SeekBar
-              audio={audio}
-              start={viewStart}
-              length={viewDur}
-              label="전체 플레이어 재생 위치"
-              idle={idlePos}
-              onSeek={seekView}
-            />
-            {enforce && (
-              <p className="trim-playing">
-                <span className="trim-stamp">구간</span>
-                원본 {fmt(rng.start)}–{fmt(rng.end)} 재생 중
-              </p>
-            )}
-            <div className="skip-row">
-              <button
-                className="text-button"
-                aria-label="10초 뒤로"
-                onClick={() => seekBy(-10)}
-              >
-                <RotateCcw size={16} /> 10초
-              </button>
-              <button
-                className="text-button"
-                aria-label="10초 앞으로"
-                onClick={() => seekBy(10)}
-              >
-                10초 <RotateCw size={16} />
-              </button>
+            <div className="fp-panel glass glass-dark">
+              <span className="glass-rim" aria-hidden="true" />
+              <h2>{current.title}</h2>
+              <p>{current.artist}</p>
+              {enforce && (
+                <p className="trim-playing">
+                  <span className="trim-stamp">구간</span>
+                  원본 {fmt(rng.start)}–{fmt(rng.end)} 재생 중
+                </p>
+              )}
+              <SeekBar
+                audio={audio}
+                start={viewStart}
+                length={viewDur}
+                label="전체 플레이어 재생 위치"
+                idle={idlePos}
+                onSeek={seekView}
+              />
+              <PlayerControls
+                size="full"
+                playing={playing}
+                shuffle={shuffle}
+                repeat={repeat}
+                onShuffle={toggleShuffle}
+                onPrev={() => next(-1)}
+                onTogglePlay={togglePlay}
+                onNext={() => next()}
+                onRepeat={cycleRepeat}
+              />
+              <div className="skip-row">
+                <button
+                  className="text-button"
+                  aria-label="10초 뒤로"
+                  onClick={() => seekBy(-10)}
+                >
+                  <RotateCcw size={16} /> 10초
+                </button>
+                <button
+                  className="text-button"
+                  aria-label="10초 앞으로"
+                  onClick={() => seekBy(10)}
+                >
+                  10초 <RotateCw size={16} />
+                </button>
+              </div>
             </div>
-            <PlayerControls
-              size="full"
-              playing={playing}
-              shuffle={shuffle}
-              repeat={repeat}
-              onShuffle={toggleShuffle}
-              onPrev={() => next(-1)}
-              onTogglePlay={togglePlay}
-              onNext={() => next()}
-              onRepeat={cycleRepeat}
-            />
-            <div className="speed-control">
-              <span>재생 속도</span>
-              <span className="select-wrap">
+            <div className="fp-pills">
+              <label className="pill glass glass-clear">
+                <span className="glass-rim" aria-hidden="true" />
+                <span>
+                  속도 <b>{speed}×</b>
+                </span>
                 <select
                   aria-label="재생 속도"
                   value={speed}
@@ -3678,14 +3689,19 @@ export default function Home() {
                     </option>
                   ))}
                 </select>
-              </span>
-            </div>
-            <div className="speed-control sleep-control">
-              <span>
-                수면 타이머
-                {sleep && <small className="sleep-left">{sleepLeft}</small>}
-              </span>
-              <span className="select-wrap">
+              </label>
+              <label className="pill glass glass-clear">
+                <span className="glass-rim" aria-hidden="true" />
+                <span>
+                  수면{" "}
+                  <b>
+                    {!sleep
+                      ? "끄기"
+                      : sleep.mode === "time"
+                        ? sleepLeft.replace(" 남음", "")
+                        : sleepLeft}
+                  </b>
+                </span>
                 <select
                   aria-label="수면 타이머"
                   value={
@@ -3703,7 +3719,26 @@ export default function Home() {
                     </option>
                   ))}
                 </select>
-              </span>
+              </label>
+              <button
+                className="pill glass glass-clear"
+                onClick={() =>
+                  sheetRef.current
+                    ?.querySelector(".up-next")
+                    ?.scrollIntoView({
+                      behavior: matchMedia("(prefers-reduced-motion: reduce)")
+                        .matches
+                        ? "auto"
+                        : "smooth",
+                      block: "start",
+                    })
+                }
+              >
+                <span className="glass-rim" aria-hidden="true" />
+                <span>
+                  다음 재생 <b>{upcoming.length}곡</b>
+                </span>
+              </button>
             </div>
             <button
               className="secondary wide"
