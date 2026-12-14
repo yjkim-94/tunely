@@ -683,11 +683,38 @@ export default function Home() {
     const t = setTimeout(() => setNotice(""), notice.action ? 8000 : 6000);
     return () => clearTimeout(t);
   }, [notice, setNotice]);
+  // Aborts job polling / receive confirmations, so a late response cannot set a renewed session cookie.
+  const jobsAbort = useRef<AbortController | undefined>(undefined);
+  const receiveAbort = useRef<AbortController | undefined>(undefined);
+  const miscAbort = useRef<AbortController | undefined>(undefined);
+  const jobSignal = useCallback((which: "poll" | "receive" | "misc" = "poll") => {
+    const ref =
+      which === "poll" ? jobsAbort : which === "receive" ? receiveAbort : miscAbort;
+    if (!ref.current || ref.current.signal.aborted)
+      ref.current = new AbortController();
+    const c = new AbortController();
+    const outer = ref.current.signal;
+    const t = setTimeout(() => c.abort(), 12000);
+    const stop = () => c.abort();
+    outer.addEventListener("abort", stop, { once: true });
+    c.signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(t);
+        outer.removeEventListener("abort", stop);
+      },
+      { once: true },
+    );
+    return { signal: c.signal, done: () => clearTimeout(t) };
+  }, []);
   const logoutLocal = useCallback(() => {
     setAuth(false);
     audio.current?.pause();
     abort.current?.abort();
     searchAbort.current?.abort();
+    jobsAbort.current?.abort();
+    receiveAbort.current?.abort();
+    miscAbort.current?.abort();
     void setSetting("session-expiry", 0);
     setNotice("다시 로그인이 필요합니다.");
   }, [setNotice]);
@@ -695,6 +722,7 @@ export default function Home() {
   const lastRefresh = useRef(0);
   const nextTry = useRef(0);
   const failures = useRef(0);
+  const stuck = useRef(0);
   // The server slides the cookie; mirror its new expiry. Resolves "401" only when the session is really gone.
   const refreshSession = useCallback(async (): Promise<"ok" | "401" | "fail"> => {
     if (renewing.current) return "fail";
@@ -704,7 +732,16 @@ export default function Home() {
       const data = await res.json();
       lastRefresh.current = Date.now();
       failures.current = 0;
-      nextTry.current = Date.now() + 60_000;
+      // A clock far ahead leaves the new expiry still within a minute of "now": back off
+      // 5 min, then 30 min, instead of asking every minute; a healthy expiry resets it.
+      if (data.expires <= Date.now() / 1000 + 60) {
+        stuck.current += 1;
+        nextTry.current =
+          Date.now() + (stuck.current === 1 ? 300_000 : 1_800_000);
+      } else {
+        stuck.current = 0;
+        nextTry.current = Date.now() + 60_000;
+      }
       setExpires(data.expires);
       await setSetting("session-expiry", data.expires);
       return "ok";
@@ -1426,7 +1463,12 @@ export default function Home() {
         void updateRestoreMeta((m) => void delete m[job.video_id]).catch(
           () => {},
         );
-        await api(`jobs/${job.id}/received`, {});
+        const rs = jobSignal("receive");
+        try {
+          await api(`jobs/${job.id}/received`, {}, rs.signal);
+        } finally {
+          rs.done();
+        }
         receiveRetry.current.delete(job.id);
         setJobs((old) => old.filter((j) => j.id !== job.id));
         setNotice(`‘${job.title}’을 보관함에 담았어요.`);
@@ -1447,16 +1489,22 @@ export default function Home() {
         receivingRef.current.delete(job.id);
       }
     },
-    [refresh, metaFor, setNotice],
+    [refresh, metaFor, setNotice, jobSignal],
   );
   useEffect(() => {
     if (!auth) return;
-    setPlaylogPoster((events) =>
-      api("debug/playback", {
-        device: navigator.userAgent.slice(0, 280),
-        events,
-      }),
-    );
+    setPlaylogPoster(async (events) => {
+      const s = jobSignal("misc");
+      try {
+        return await api(
+          "debug/playback",
+          { device: navigator.userAgent.slice(0, 280), events },
+          s.signal,
+        );
+      } finally {
+        s.done();
+      }
+    });
     const vis = () => {
       plog(document.hidden ? "hidden" : "visible", {
         id: audio.current && !audio.current.paused ? "playing" : "paused",
@@ -1470,10 +1518,17 @@ export default function Home() {
       document.removeEventListener("visibilitychange", vis);
       clearInterval(timer);
     };
-  }, [auth]);
+  }, [auth, jobSignal]);
   useEffect(() => {
     if (!auth) return;
-    setSyncPoster((body) => api("library/sync", body));
+    setSyncPoster(async (body) => {
+      const s = jobSignal("misc");
+      try {
+        return await api("library/sync", body, s.signal);
+      } finally {
+        s.done();
+      }
+    });
     const update = () => setSyncInfo(syncStatus());
     const off = onSyncChange(update);
     update();
@@ -1622,8 +1677,10 @@ export default function Home() {
   const jobsOk = useRef(0);
   const orphansChecked = useRef(false);
   const syncJobs = useCallback(async () => {
+    const js = jobSignal();
     try {
-      const r = await api("jobs");
+      const r = await api("jobs", undefined, js.signal);
+      js.done();
       const d: { jobs: Job[]; agent: { online: boolean } } = await r.json();
       jobFails.current = 0;
       setJobsDown(false);
@@ -1691,6 +1748,8 @@ export default function Home() {
         await receive(j);
       }
     } catch {
+      js.done();
+      if (js.signal.aborted && jobsAbort.current?.signal.aborted) return;
       if (++jobFails.current >= 2) {
         setJobsOkAt(jobsOk.current);
         setJobsDown(true);
@@ -1732,6 +1791,7 @@ export default function Home() {
     document.addEventListener("visibilitychange", onVis);
     return () => {
       clearInterval(timer);
+      jobsAbort.current?.abort();
       document.removeEventListener("visibilitychange", onVis);
     };
   }, [auth, offline, fastPoll, syncJobs]);
@@ -3336,6 +3396,12 @@ export default function Home() {
                   <button
                     className="secondary"
                     onClick={async () => {
+                      audio.current?.pause();
+                      abort.current?.abort();
+                      searchAbort.current?.abort();
+                      jobsAbort.current?.abort();
+                      receiveAbort.current?.abort();
+                      miscAbort.current?.abort();
                       try {
                         await api("auth/logout", {});
                       } catch {
