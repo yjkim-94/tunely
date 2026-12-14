@@ -313,8 +313,8 @@ const sameMeta = (a: Meta, b: Meta) =>
     a.art?.size === b.art?.size &&
     a.art?.type === b.art?.type &&
     a.thumbnail === b.thumbnail);
-/** Songs up to this size are played from an in-memory copy (iOS reads Blob files slowly in the background). */
-const MEM_MAX = 60 * 1024 * 1024;
+/** Songs up to this size are prefetched into memory (iOS reads Blob files slowly in the background). */
+const MEM_MAX = 40 * 1024 * 1024;
 /** Copy a stored Blob into memory; undefined when too big or the copy failed (use the original then). */
 async function toMemory(blob: Blob): Promise<Blob | undefined> {
   if (blob.size > MEM_MAX) return undefined;
@@ -874,11 +874,12 @@ export default function Home() {
     prefetched.current = undefined;
     const hit = pf && pf.id === current.id ? pf.blob : undefined;
     curMem.current = undefined;
+    pfArmed.current = false;
     plog("load-start", { id: current.id, parts: current.parts || 0 });
     if (hit) plog("prefetch-hit", { id: current.id });
     void (hit
       ? Promise.resolve({ blob: hit, mem: true })
-      : loadPlayable(current.id)
+      : trackAudio(current.id).then((blob) => ({ blob, mem: false }))
     )
       .then(({ blob, mem }) => {
         plog("src-set", {
@@ -906,9 +907,12 @@ export default function Home() {
   }, [current?.id, auth, ready]);
   // --- Prefetch: keep the next song in memory (one entry) while the current one plays. ---
   const prefetched = useRef<{ id: string; blob: Blob } | undefined>(undefined);
-  const prefetching = useRef<string | undefined>(undefined);
+  const prefetching = useRef<{ epoch: number; id: string } | undefined>(
+    undefined,
+  );
   const pfTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pfEpoch = useRef(0);
+  const pfArmed = useRef(false);
   // The current song's in-memory copy (if it was small enough); reused by the stall watchdog.
   const curMem = useRef<{ id: string; blob: Blob } | undefined>(undefined);
   const nextIdRef = useRef<() => string | undefined>(() => undefined);
@@ -922,12 +926,19 @@ export default function Home() {
     if (!id) return;
     const skip = (why: string) => plog("prefetch-skip", { id, why });
     if (id === current?.id) return skip("current");
-    if (prefetched.current?.id === id || prefetching.current === id) return;
+    if (prefetched.current?.id === id) return;
+    const epoch = pfEpoch.current;
+    const busy = prefetching.current;
+    if (busy) {
+      // One read at a time: an identical one is already running, else try again shortly.
+      if (!(busy.epoch === epoch && busy.id === id)) armPrefetch(1000);
+      return;
+    }
     const m = tracks.find((t) => t.id === id);
     if (!m) return skip("missing");
     if (trackSize(m) > MEM_MAX) return skip("too-big");
-    const epoch = pfEpoch.current;
-    prefetching.current = id;
+    const mine = { epoch, id };
+    prefetching.current = mine;
     const t0 = Date.now();
     try {
       const blob = await trackAudio(id);
@@ -944,7 +955,7 @@ export default function Home() {
     } catch {
       skip("error");
     } finally {
-      if (prefetching.current === id) prefetching.current = undefined;
+      if (prefetching.current === mine) prefetching.current = undefined;
     }
   };
   const runPrefetchRef = useRef(runPrefetch);
@@ -985,13 +996,19 @@ export default function Home() {
     const a = audio.current;
     const id = current?.id;
     if (!a || !id || !stallWatch.current || srcFor.current !== id) return;
+    if (a.paused && !playOnLoad.current) return stopStall();
     if (stallRetries.current >= 2) {
       plog("stall-giveup", { id });
       stopStall();
       return;
     }
     const n = ++stallRetries.current;
-    plog("stall-retry", { id, n });
+    plog("stall-retry", {
+      id,
+      n,
+      at: Math.round(a.currentTime * 10) / 10,
+      hidden: document.hidden,
+    });
     const epoch = pfEpoch.current;
     const mem = curMem.current;
     void (mem && mem.id === id
@@ -1018,6 +1035,7 @@ export default function Home() {
   };
   const armStall = () => {
     if (!stallWatch.current) return;
+    if (audio.current?.paused && !playOnLoad.current) return stopStall();
     clearTimeout(stallTimer.current);
     stallTimer.current = setTimeout(() => stallRetryRef.current(), 4000);
   };
@@ -1184,6 +1202,7 @@ export default function Home() {
     const wasTrack = sleepRef.current.mode === "track";
     setSleep(null);
     const a = audio.current;
+    stopStall();
     const loadPending = playOnLoad.current;
     // A song that is still loading must not start by itself after the timer fired.
     playOnLoad.current = false;
@@ -1314,7 +1333,11 @@ export default function Home() {
       play: () => {
         void audio.current?.play().catch(() => {});
       },
-      pause: () => audio.current?.pause(),
+      pause: () => {
+        playOnLoad.current = false;
+        stopStall();
+        audio.current?.pause();
+      },
       previoustrack: () => next(-1),
       nexttrack: () => next(),
       seekto: (d) => {
@@ -2457,7 +2480,11 @@ export default function Home() {
     }
   };
   const togglePlay = () => {
-    if (playing) audio.current?.pause();
+    if (playing) {
+      playOnLoad.current = false;
+      stopStall();
+      audio.current?.pause();
+    }
     else if (
       current &&
       (loadFailed.current === current.id || audio.current?.error)
@@ -3727,6 +3754,10 @@ export default function Home() {
         onPlay={() => setPlaying(true)}
         onPlaying={() => {
           stopStall();
+          if (!pfArmed.current) {
+            pfArmed.current = true;
+            armPrefetch();
+          }
           plog("playing", {
             id: current?.id,
             at: Math.round((audio.current?.currentTime || 0) * 10) / 10,
@@ -3802,14 +3833,13 @@ export default function Home() {
             dur: Math.round(a.duration * 10) / 10,
             autoplay: playOnLoad.current,
           });
-          armPrefetch();
+          if (!playOnLoad.current) stopStall();
           if (playOnLoad.current) {
             playOnLoad.current = false;
-            stallWatch.current = true;
-            armStall();
             void a.play().catch((e: unknown) => {
-              stopStall();
               const err = e as { name?: string; message?: string };
+              if (err?.name === "AbortError") return; // a watchdog retry swapped the source
+              stopStall();
               plog("play-rejected", {
                 id: current?.id,
                 name: err?.name,
@@ -3817,6 +3847,8 @@ export default function Home() {
               });
               setNotice("재생 버튼을 눌러 주세요.");
             });
+            stallWatch.current = true; // play() has run: the element is no longer paused
+            armStall();
           }
         }}
         onTimeUpdate={() => {
