@@ -74,6 +74,7 @@ import {
   flushLibrary,
   initialBackup,
   installSyncHooks,
+  resetForAdopt,
   onSyncChange,
   setSyncPoster,
   syncStatus,
@@ -85,10 +86,30 @@ import { SeekBar } from "./seekbar";
 import { PlayerControls } from "./controls";
 import { TrackRow, TrackCard } from "./trackrow";
 import { useReorder } from "./reorder";
-import { deviceId } from "./device";
+import { deviceId, deviceName, setDeviceId, setDeviceName } from "./device";
+import { defaultDeviceName, recentlyActive, shouldAdopt } from "./lib/device";
 import { sampleTint, tintStyle, useTint } from "./tint";
 
 if (typeof window !== "undefined") installSyncHooks();
+type Device = {
+  id: string;
+  name: string;
+  tracks: number;
+  playlists: number;
+  last_seen: string | null;
+  current: boolean;
+};
+const deviceLabel = (d: Pick<Device, "id" | "name">) =>
+  d.id === "legacy" ? "기기 구분 전 백업" : d.name || "이름 없는 기기";
+const deviceDetail = (d: Device) =>
+  [
+    `곡 ${d.tracks} · 재생목록 ${d.playlists}`,
+    d.last_seen
+      ? "마지막 사용 " + new Date(d.last_seen).toLocaleDateString("ko-KR")
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 type LibTrack = {
   video_id: string;
   title: string;
@@ -372,6 +393,14 @@ export default function Home() {
       tracks: LibTrack[];
       playlists: LibPlaylist[];
       total: number;
+    } | null>(null),
+    [devices, setDevices] = useState<Device[] | null>(null),
+    [devicePicker, setDevicePicker] = useState<Device[] | null>(null),
+    [deviceWarn, setDeviceWarn] = useState<Device | null>(null),
+    [deviceDelete, setDeviceDelete] = useState<Device | null>(null),
+    [nameSheet, setNameSheet] = useState<{
+      value: string;
+      first: boolean;
     } | null>(null),
     [restorePicks, setRestorePicks] = useState<string[]>([]),
     [restoreBusy, setRestoreBusy] = useState(false),
@@ -1767,6 +1796,21 @@ export default function Home() {
       document.removeEventListener("visibilitychange", retry);
     };
   }, [auth]);
+  // Ask for the device name once per launch; "나중에" only closes it until the next launch.
+  const nameAsked = useRef(false);
+  useEffect(() => {
+    if (!auth || !ready || nameAsked.current || deviceName() !== null) return;
+    nameAsked.current = true;
+    setNameSheet({
+      value: defaultDeviceName(navigator.userAgent, navigator.maxTouchPoints),
+      first: true,
+    });
+  }, [auth, ready]);
+  useEffect(() => {
+    if (!auth || offline || tab !== "settings") return;
+    void loadDevices().catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth, offline, tab]);
   useEffect(() => {
     if (!auth) return;
     if (!pushSupported()) return setPushState("unsupported");
@@ -1824,12 +1868,85 @@ export default function Home() {
       setNotice(errorText(e));
     }
   }
-  async function openRestore() {
+  async function loadDevices(): Promise<Device[]> {
+    const list: Device[] = (await (await api("devices")).json()).devices;
+    setDevices(list);
+    return list;
+  }
+  async function saveDeviceName() {
+    if (!nameSheet) return;
+    const name = nameSheet.value.trim().slice(0, 40);
+    if (!name) return;
+    setRestoreBusy(true);
+    try {
+      await api("devices/me", { name }, undefined, "PUT");
+      setDeviceName(name);
+      setNameSheet(null);
+      void loadDevices().catch(() => {});
+    } catch (e) {
+      setNotice(errorText(e));
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+  async function openDevicePicker() {
+    setRestoreBusy(true);
+    try {
+      setDevicePicker(await loadDevices());
+    } catch (e) {
+      setNotice(errorText(e));
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+  async function chooseDevice(d: Device, warned = false) {
+    if (!warned && !d.current && recentlyActive(d.last_seen, Date.now())) {
+      setDeviceWarn(d);
+      return;
+    }
+    setDeviceWarn(null);
+    setRestoreBusy(true);
+    try {
+      const local = await db.tracks.count();
+      if (shouldAdopt(d.id, deviceId(), local)) {
+        const r: { id: string; name: string } = await (
+          await api("devices/adopt", { target: d.id })
+        ).json();
+        setDeviceId(d.id);
+        setDeviceName(r.name);
+        resetForAdopt();
+      }
+    } catch (e) {
+      setNotice(errorText(e));
+      setRestoreBusy(false);
+      return;
+    }
+    setDevicePicker(null);
+    await openRestore(d.id);
+  }
+  async function deleteDevice(d: Device) {
+    setRestoreBusy(true);
+    try {
+      await api(
+        "devices/" + encodeURIComponent(d.id),
+        undefined,
+        undefined,
+        "DELETE",
+      );
+      setDeviceDelete(null);
+      await loadDevices();
+    } catch (e) {
+      setNotice(errorText(e));
+    } finally {
+      setRestoreBusy(false);
+    }
+  }
+  async function openRestore(device: string) {
     setRestoreBusy(true);
     try {
       await flushLibrary();
       const d: { tracks: LibTrack[]; playlists: LibPlaylist[] } = await (
-        await api("library")
+        await api("library?device=" + encodeURIComponent(device))
       ).json();
       d.tracks.forEach((t) => serverMeta.current.set(t.video_id, t));
       const have = new Set(await db.tracks.toCollection().primaryKeys());
@@ -3497,7 +3614,7 @@ export default function Home() {
                     <button
                       className="secondary"
                       disabled={restoreBusy || offline}
-                      onClick={() => void openRestore()}
+                      onClick={() => void openDevicePicker()}
                     >
                       {restoreBusy ? (
                         <LoaderCircle className="spin" size={15} />
@@ -3507,6 +3624,54 @@ export default function Home() {
                       보관함 복구
                     </button>
                   </div>
+                </div>
+                <div className="settings-card">
+                  <h3>기기</h3>
+                  <p>
+                    기기마다 보관함 백업이 따로 저장돼요. 앱을 다시 설치하면
+                    복구에서 기기를 골라 이어받아요.
+                  </p>
+                  <div className="setting-row">
+                    <div>
+                      <b>{deviceName() || "이름 없음"}</b>
+                      <small>이 기기 이름</small>
+                    </div>
+                    <button
+                      className="text-button"
+                      onClick={() =>
+                        setNameSheet({
+                          value:
+                            deviceName() ??
+                            defaultDeviceName(
+                              navigator.userAgent,
+                              navigator.maxTouchPoints,
+                            ),
+                          first: false,
+                        })
+                      }
+                    >
+                      이름 바꾸기
+                    </button>
+                  </div>
+                  {devices?.map((d) => (
+                    <div className="setting-row" key={d.id}>
+                      <div>
+                        <b>{deviceLabel(d)}</b>
+                        <small>{deviceDetail(d)}</small>
+                      </div>
+                      {d.current ? (
+                        <small>이 기기</small>
+                      ) : (
+                        <button
+                          className="text-button danger"
+                          disabled={offline}
+                          onClick={() => setDeviceDelete(d)}
+                        >
+                          백업 지우기
+                        </button>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </section>
               <section className="settings-section" aria-labelledby="set-push">
@@ -4501,6 +4666,180 @@ export default function Home() {
             >
               {picks.length ? `${picks.length}곡 담기` : "곡을 선택하세요"}
             </button>
+          </div>
+        </div>
+      )}
+      {nameSheet && (
+        <div className="modal-backdrop">
+          <div className="dialog-frame">
+            <form
+              className="dialog"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void saveDeviceName();
+              }}
+              role="dialog"
+              aria-modal="true"
+              aria-label="이 기기 이름"
+            >
+              <div className="modal-heading">
+                <h2>이 기기 이름</h2>
+                <button
+                  className="icon"
+                  type="button"
+                  aria-label="닫기"
+                  onClick={() => setNameSheet(null)}
+                >
+                  <X />
+                </button>
+              </div>
+              <p>
+                앱을 다시 설치할 때 이 이름으로 내 보관함을 찾아요. 나중에
+                설정에서 바꿀 수 있어요.
+              </p>
+              <label>
+                이름
+                <input
+                  required
+                  maxLength={40}
+                  autoFocus
+                  value={nameSheet.value}
+                  onChange={(e) =>
+                    setNameSheet({ ...nameSheet, value: e.target.value })
+                  }
+                />
+              </label>
+              <button
+                className="primary wide"
+                disabled={restoreBusy || offline || !nameSheet.value.trim()}
+              >
+                저장
+              </button>
+              {nameSheet.first && (
+                <div className="dialog-actions">
+                  <button
+                    className="text-button"
+                    type="button"
+                    onClick={() => setNameSheet(null)}
+                  >
+                    나중에
+                  </button>
+                </div>
+              )}
+            </form>
+          </div>
+        </div>
+      )}
+      {devicePicker && (
+        <div className="modal-backdrop">
+          <div
+            className="dialog picker"
+            role="dialog"
+            aria-modal="true"
+            aria-label="복구할 기기 고르기"
+          >
+            <div className="modal-heading">
+              <h2>복구할 기기</h2>
+              <button
+                className="icon"
+                aria-label="닫기"
+                onClick={() => setDevicePicker(null)}
+              >
+                <X />
+              </button>
+            </div>
+            <p className="restore-summary">
+              어느 기기의 보관함을 복구할지 골라 주세요.
+            </p>
+            <div className="picker-list">
+              {devicePicker.map((d) => (
+                <button
+                  key={d.id}
+                  className="pick-row"
+                  disabled={restoreBusy}
+                  onClick={() => void chooseDevice(d)}
+                >
+                  <span>
+                    <b>
+                      {deviceLabel(d)}
+                      {d.current ? " · 이 기기" : ""}
+                    </b>
+                    <small>{deviceDetail(d)}</small>
+                  </span>
+                </button>
+              ))}
+              {!devicePicker.length && <p>아직 백업된 기기가 없어요.</p>}
+            </div>
+          </div>
+        </div>
+      )}
+      {deviceWarn && (
+        <div className="modal-backdrop">
+          <div className="dialog-frame">
+            <div
+              className="dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="기기 이어받기"
+            >
+              <div className="modal-heading">
+                <h2>{deviceLabel(deviceWarn)}</h2>
+              </div>
+              <p>
+                이 기기가 아직 사용 중일 수 있어요. 이어받으면 두 앱이 같은
+                보관함을 함께 고치게 돼요.
+              </p>
+              <button
+                className="primary wide"
+                disabled={restoreBusy}
+                onClick={() => void chooseDevice(deviceWarn, true)}
+              >
+                그래도 이어받기
+              </button>
+              <div className="dialog-actions">
+                <button
+                  className="text-button"
+                  onClick={() => setDeviceWarn(null)}
+                >
+                  취소
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {deviceDelete && (
+        <div className="modal-backdrop">
+          <div className="dialog-frame">
+            <div
+              className="dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-label="백업 지우기"
+            >
+              <div className="modal-heading">
+                <h2>백업 지우기</h2>
+              </div>
+              <p>
+                ‘{deviceLabel(deviceDelete)}’의 백업을 지울까요? 그 기기 안의
+                음악은 지워지지 않아요.
+              </p>
+              <button
+                className="primary wide"
+                disabled={restoreBusy || offline}
+                onClick={() => void deleteDevice(deviceDelete)}
+              >
+                백업 지우기
+              </button>
+              <div className="dialog-actions">
+                <button
+                  className="text-button"
+                  onClick={() => setDeviceDelete(null)}
+                >
+                  취소
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}
