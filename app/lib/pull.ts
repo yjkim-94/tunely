@@ -15,6 +15,12 @@ export function pullDistance(dy: number): number {
   return PULL_MAX * (1 - Math.exp(-dy / RESISTANCE));
 }
 
+/** Icon turn (degrees) while pulling: 180 at the threshold, none when the user asked for reduced motion. */
+export function pullRotation(distance: number, reduced: boolean): number {
+  if (reduced) return 0;
+  return Math.min(Math.max(distance, 0) / PULL_THRESHOLD, 1) * 180;
+}
+
 export function shouldRefresh(distance: number): boolean {
   return distance >= PULL_THRESHOLD;
 }

@@ -1953,7 +1953,11 @@ export default function Home() {
     if (!devicePicker) return;
     const code = normalizeCode(devicePicker.code);
     if (!code) {
-      setDevicePicker({ ...devicePicker, error: "복구 코드가 맞지 않아요." });
+      setDevicePicker({
+        ...devicePicker,
+        error:
+          "복구 코드는 8자예요. 설정의 '기기'에 적어 둔 코드를 확인해 주세요.",
+      });
       return;
     }
     // Your own code is just this device's backup; the server would refuse to adopt it.
@@ -2058,6 +2062,17 @@ export default function Home() {
           ).json();
           setDeviceId(r.id);
           setDeviceName(r.name);
+          // The old device row (and its code) is gone: show the adopted one at once, whatever the reload below does.
+          setDevices((d) => ({
+            legacy: d?.legacy ?? null,
+            device: {
+              name: r.name,
+              code: r.code,
+              tracks: 0,
+              playlists: 0,
+              last_seen: new Date().toISOString(),
+            },
+          }));
           resetForAdopt();
         } finally {
           resumeSync();
@@ -3780,8 +3795,8 @@ export default function Home() {
                   )}
                   {devices && !devices.device && (
                     <small>
-                      아직 백업이 없어서 복구 코드가 없어요. 곡을 담으면
-                      만들어져요.
+                      복구 코드를 불러오지 못했어요. 화면을 당겨 다시
+                      불러오세요.
                     </small>
                   )}
                   {devices?.legacy && (
@@ -4931,38 +4946,35 @@ export default function Home() {
                 void findByCode();
               }}
             >
-              <label>
-                복구 코드
-                <span className="code-find">
-                  <input
-                    value={devicePicker.code}
-                    placeholder="XXXX-XXXX"
-                    autoCapitalize="characters"
-                    autoCorrect="off"
-                    autoComplete="off"
-                    spellCheck={false}
-                    maxLength={20}
-                    aria-invalid={devicePicker.error ? true : undefined}
-                    aria-describedby={
-                      devicePicker.error ? "code-error" : undefined
-                    }
-                    onChange={(e) =>
-                      setDevicePicker({ code: e.target.value, error: "" })
-                    }
-                  />
-                  <button
-                    className="secondary"
-                    disabled={
-                      restoreBusy || offline || !devicePicker.code.trim()
-                    }
-                  >
-                    {restoreBusy ? (
-                      <LoaderCircle className="spin" size={15} />
-                    ) : null}
-                    찾기
-                  </button>
-                </span>
-              </label>
+              <label htmlFor="code-input">복구 코드</label>
+              <span className="code-find">
+                <input
+                  id="code-input"
+                  value={devicePicker.code}
+                  placeholder="XXXX-XXXX"
+                  autoCapitalize="characters"
+                  autoCorrect="off"
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={20}
+                  aria-invalid={devicePicker.error ? true : undefined}
+                  aria-describedby={
+                    devicePicker.error ? "code-error" : undefined
+                  }
+                  onChange={(e) =>
+                    setDevicePicker({ code: e.target.value, error: "" })
+                  }
+                />
+                <button
+                  className="secondary"
+                  disabled={restoreBusy || offline || !devicePicker.code.trim()}
+                >
+                  {restoreBusy ? (
+                    <LoaderCircle className="spin" size={15} />
+                  ) : null}
+                  찾기
+                </button>
+              </span>
               {devicePicker.error && (
                 <p id="code-error" className="code-error" role="alert">
                   {devicePicker.error}

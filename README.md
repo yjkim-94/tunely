@@ -128,12 +128,18 @@ Vercel에서 YouTube 다운로드를 시도하면 봇으로 판단되어 차단�
 
 **기기별 보관함**: `supabase/2026-12-14-per-device.sql`을 **새 버전을 배포하기 전에** Supabase SQL 편집기에서 실행합니다(다시 실행해도 안전). 이전에 실행했어도 새 버전을 배포하기 전에 한 번 더 실행해 `adopt_device()` 함수를 만들어 두세요. `devices` 표를 만들고, 보관함 백업·대기열·푸시 구독에 `device_id` 열을 더합니다. 기존 백업은 `legacy`로 남습니다.
 
-**기기 복구 코드 되찾기·바꾸기**: 새 버전을 배포하기 전에 같은 SQL 파일(5절)을 다시 실행하면 `devices.code` 열이 생기고 기존 기기에 코드가 채워집니다. 사용자가 코드를 잃어버리면 Supabase 대시보드 Table Editor에서 `devices` 표를 열어 이름이나 `last_seen`으로 기기를 찾고 `code` 값을 읽어 알려 주세요. 새 코드가 필요하면 `code` 칸을 직접 고치면 됩니다. SQL 편집기에서는 다음처럼 합니다.
+**기기 복구 코드 되찾기·바꾸기**: 새 버전을 배포하기 전에 같은 SQL 파일(6절)을 다시 실행하면 `devices.code` 열이 생기고 기존 기기에 코드가 채워집니다. 사용자가 코드를 잃어버리면 Supabase 대시보드 Table Editor에서 `devices` 표를 열어 이름이나 `last_seen`으로 기기를 찾고 `code` 값을 읽어 알려 주세요. 새 코드가 필요하면 `code` 칸을 직접 고치면 됩니다. SQL 편집기에서는 다음처럼 합니다.
 
 ```sql
 select name, code, last_seen from devices order by last_seen desc;
 update devices set code = gen_device_code() where name = '…';
 ```
+
+SQL 파일 끝의 `notify pgrst, 'reload schema';`가 PostgREST 스키마 캐시를 다시 읽게 합니다. 실행한 뒤에도 서버가 `code` 열을 못 찾는다면(400/502) 이 한 줄만 다시 실행하세요.
+
+**복구 코드의 한계(코드로는 더 줄일 수 없는 부분)**
+- 코드 추측 제한은 함수 인스턴스별 메모리에 있습니다. 세션 토큰당 분당 10회와 접속 IP당 분당 20회를 함께 걸지만, 인스턴스끼리는 횟수를 나누지 않습니다. 코드는 31자 중 8자(약 8.5×10¹¹ 가지)라 추측이 사실상 어렵지만, 전체 인스턴스를 합친 제한은 Vercel Firewall의 Rate Limit 규칙을 `/api/devices/lookup`, `/api/devices/adopt`, `/api/library`(`code=` 쿼리)에 걸어 두세요.
+- 기기 번호(`X-Device-Id`)는 그 기기 백업의 열쇠입니다. 번호를 아는 사람은 그 기기의 백업을 읽고 쓸 수 있으니 복구 코드만큼 비밀로 다루고, 로그·채팅·주소창에 붙여 넣지 마세요. 서버는 번호를 목록으로 알려 주지 않고 복구 코드를 아는 사람에게만 이어받기 응답으로 돌려줍니다.
 
 코드는 헷갈리는 0·O·1·I·L을 뺀 8자입니다. 백업 행은 이 작업으로 바뀌거나 지워지지 않습니다. 정리 Cron은 백업·받을 곡이 없고 30일 넘게 쓰이지 않은 `devices` 행만 지웁니다.
 

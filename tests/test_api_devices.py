@@ -95,7 +95,8 @@ class DeviceTests(unittest.TestCase):
   with patch('api.index.sb',fake):
    self.assertEqual(self.c.get('/api/library',headers=H).status_code,200)
    self.assertEqual(self.c.get('/api/library',headers=H).status_code,200)
-  self.assertEqual(len(self.posts(fake,'/rest/v1/devices')),1)
+  self.assertEqual(len(self.posts(fake,'/rest/v1/devices')),2)   # a failed touch is not remembered: each request retries it
+  self.assertNotIn(D,_touched)
  def test_device_touch_throttled(self):
   fake=FakeSupabase()
   with patch('api.index.sb',fake):
@@ -216,7 +217,10 @@ class DeviceApiTests(unittest.TestCase):
   fake=Devices([{'id':D,'name':'iPad','code':CODE,'last_seen':'t1'},{'id':O,'name':'남','code':'ZZZZZZZZ','last_seen':'t2'}],tracks=[D,D,O,'legacy'],playlists=['legacy',D])
   with patch('api.index.sb',fake):r=self.c.get('/api/devices',headers=H)
   self.assertEqual(r.status_code,200,r.text)
-  self.assertEqual(r.json(),{'device':{'name':'iPad','code':CODE,'tracks':2,'playlists':1,'last_seen':'t1'},'legacy':{'tracks':1,'playlists':1}})
+  want={'device':{'name':'iPad','code':CODE,'tracks':2,'playlists':1,'last_seen':'t1'},'legacy':{'tracks':1,'playlists':1}}
+  self.assertEqual({k:v for k,v in r.json().items() if k!='devices'},want)
+  # old-frontend compatibility: `devices` holds only this device and legacy
+  self.assertEqual(r.json()['devices'],[{'id':D,'name':'iPad','tracks':2,'playlists':1,'last_seen':'t1','current':True},{'id':'legacy','name':'','tracks':1,'playlists':1,'last_seen':None,'current':False}])
   self.assertNotIn(O,r.text);self.assertNotIn('ZZZZZZZZ',r.text)
   for c in self.calls(fake,'GET','/rest/v1/devices'):self.assertEqual(c['params']['id'],'eq.'+D)
   for c in self.calls(fake,'GET','/rest/v1/library_device_counts'):self.assertEqual(c['params']['device_id'],'in.(legacy,'+D+')')
@@ -224,10 +228,32 @@ class DeviceApiTests(unittest.TestCase):
  def test_devices_without_header_or_legacy(self):
   fake=Devices([{'id':D,'name':'','code':CODE,'last_seen':'t'}],tracks=[D])
   with patch('api.index.sb',fake):r=self.c.get('/api/devices')
-  self.assertEqual(r.json(),{'device':None,'legacy':None})
+  self.assertEqual(r.json(),{'device':None,'legacy':None,'devices':[]})
   self.assertEqual(self.calls(fake,'GET','/rest/v1/devices'),[])
   with patch('api.index.sb',Devices([{'id':D,'name':'','code':CODE,'last_seen':'t'}],tracks=[D])):r=self.c.get('/api/devices',headers=H)
-  self.assertEqual(r.json(),{'device':{'name':'','code':CODE,'tracks':1,'playlists':0,'last_seen':'t'},'legacy':None})
+  self.assertEqual(r.json()['device'],{'name':'','code':CODE,'tracks':1,'playlists':0,'last_seen':'t'})
+  self.assertIsNone(r.json()['legacy']);self.assertEqual([d['id'] for d in r.json()['devices']],[D])
+ def test_devices_creates_missing_row(self):
+  class Late(Devices):
+   async def __call__(self,method,path,**kw):
+    if method=='POST' and path=='/rest/v1/devices' and kw.get('json',{}).get('id')==D and not self.rows:
+     await FakeSupabase.__call__(self,method,path,**kw);self.created=True
+     self.rows.append({'id':D,'name':'','code':CODE,'last_seen':'t'});return None
+    return await super().__call__(method,path,**kw)
+  fake=Late([]);fake.created=False
+  with patch('api.index.sb',fake):r=self.c.get('/api/devices',headers=H)
+  self.assertEqual(r.json()['device']['code'],CODE);self.assertTrue(fake.created)
+ def test_touch_retried_after_failure(self):
+  class Down(FakeSupabase):
+   async def __call__(self,method,path,**kw):
+    r=await super().__call__(method,path,**kw)
+    if method=='POST' and path=='/rest/v1/devices':raise HTTPException(502,'x')
+    return r
+  with patch('api.index.sb',Down()):self.c.get('/api/library',headers=H)
+  self.assertNotIn(D,_touched)
+  fake=FakeSupabase()
+  with patch('api.index.sb',fake):self.c.get('/api/library',headers=H)
+  self.assertIn(D,_touched);self.assertEqual(len(self.posts(fake,'/rest/v1/devices')),1)
  def test_normalize_code(self):
   from api.index import normalize_code
   for raw in ('K7Q2M9XD','k7q2-m9xd',' k7q2 m9xd ','K7Q2-M9XD'):self.assertEqual(normalize_code(raw),CODE)
@@ -256,6 +282,14 @@ class DeviceApiTests(unittest.TestCase):
   with patch('api.index.sb',fake):   # lookup, library?code= and adopt share one budget
    self.assertEqual(self.c.get('/api/library?code='+CODE).status_code,429)
    self.assertEqual(self.c.post('/api/devices/adopt',json={'code':CODE},headers=H).status_code,429)
+ def test_code_rate_limited_per_ip_across_sessions(self):
+  fake=Devices([{'id':'b'*22,'name':'n','code':CODE,'last_seen':'t'}])
+  with patch('api.index.sb',fake):
+   codes=[]
+   for _ in range(21):
+    for k in [k for k in _attempts if k.startswith('code:')]:_attempts.pop(k)   # a fresh login token each time
+    codes.append(self.c.post('/api/devices/lookup',json={'code':'AAAAAAAA'}).status_code)
+  self.assertEqual(codes,[404]*20+[429])
  def test_library_by_code(self):
   O='b'*22
   fake=Devices([{'id':O,'name':'n','code':CODE,'last_seen':'t'}])
@@ -323,14 +357,16 @@ class DeviceApiTests(unittest.TestCase):
 CRON={'Authorization':'Bearer '+'c'*32}
 class Cleanup(FakeSupabase):
  """devices/backup/job rows with real filtering, so a keep/remove decision is checked end to end."""
- def __init__(self,days,backed=(),jobs=()):super().__init__();self.days=dict(days);self.backed=set(backed);self.jobs=set(jobs)
+ def __init__(self,days,backed=(),jobs=()):super().__init__();self.days=dict(days);self.backed=set(backed);self.jobs=set(jobs);self.orders=[]
  async def __call__(self,method,path,**kw):
   r=await super().__call__(method,path,**kw);p=kw.get('params',{})
   ids=lambda v:set(v[4:-1].split(',')) if v.startswith('in.(') else {v[3:]}
   if path=='/rest/v1/devices' and method in ('GET','DELETE'):
    cutoff=datetime.fromisoformat(p['last_seen'][3:]);assert p['last_seen'].startswith('lt.')
-   old=[i for i,d in self.days.items() if datetime.now(timezone.utc)-timedelta(days=d)<cutoff and ('id' not in p or i in ids(p['id']))]
-   if method=='GET':return [{'id':i} for i in old]
+   gt=p['id'][3:] if p.get('id','').startswith('gt.') else None
+   old=[i for i,d in sorted(self.days.items()) if datetime.now(timezone.utc)-timedelta(days=d)<cutoff and (gt is not None and i>gt or gt is None and ('id' not in p or i in ids(p['id'])))]
+   if method=='GET':
+    self.orders.append(p.get('order'));return [{'id':i} for i in old[:int(p.get('limit',len(old)))]]
    for i in old:self.days.pop(i)
    return [{'id':i} for i in old]
   if method=='GET' and path=='/rest/v1/library_device_counts':return [{'device_id':d} for d in ids(p['device_id']) if d in self.backed]
@@ -356,6 +392,14 @@ class CleanupTests(unittest.TestCase):
  def test_cleanup_never_deletes_backup_rows(self):
   fake=Cleanup({'a'*22:31,'b'*22:60},backed={'b'*22});self.run_cleanup(fake)
   self.assertEqual([c for c in fake.calls if c[0]=='DELETE' and c[1] in ('/rest/v1/library_tracks','/rest/v1/library_playlists')],[])
+ def test_cleanup_pages_past_a_full_page_of_kept_devices(self):
+  kept=['%022d'%i for i in range(5)];gone=['z'*22,'y'*22]   # every device on the first pages is backed up
+  fake=Cleanup({**{k:40 for k in kept},**{k:40 for k in gone}},backed=kept)
+  with patch('api.index.PAGE',2):j=self.run_cleanup(fake)
+  self.assertEqual(j['devices_removed'],2);self.assertEqual(set(fake.days),set(kept))
+  self.assertTrue(len(fake.orders)>=4);self.assertEqual(set(fake.orders),{'id.asc'})
+  gets=[c[2]['params'] for c in fake.calls if c[:2]==('GET','/rest/v1/devices')]
+  self.assertNotIn('id',gets[0]);self.assertTrue(all(g['id'].startswith('gt.') for g in gets[1:]))
  def test_cleanup_devices_failure_does_not_fail_cleanup(self):
   class Down(Cleanup):
    async def __call__(self,method,path,**kw):

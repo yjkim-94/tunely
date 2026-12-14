@@ -470,11 +470,14 @@ main {
 .picker > input {
   width: 100%;
 }
+.dialog label[for="code-input"] {
+  margin-bottom: 0;
+}
 .code-find {
   display: flex;
   gap: var(--space-2);
   align-items: center;
-  margin-top: var(--space-2);
+  margin: var(--space-2) 0 var(--space-4);
 }
 .dialog .code-find input {
   flex: 1;
@@ -675,4 +678,18 @@ main {
 }
 .pull-indicator.dragging {
   transition: none;
+}
+/* Refreshing: rest below the top bar (52-56px) so the connection chip stays visible. */
+.pull-indicator.refreshing {
+  transform: translate(-50%, calc(var(--space-12) + var(--space-3)));
+}
+@media (prefers-reduced-motion: reduce) {
+  /* No travel and no turning: the indicator fades in at its resting place (DESIGN.md 10.1). */
+  .pull-indicator,
+  .pull-indicator.dragging {
+    transform: translate(-50%, calc(var(--space-12) + var(--space-3)));
+  }
+  .pull-indicator svg:not(.spin) {
+    transform: none !important;
+  }
 }

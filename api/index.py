@@ -144,6 +144,8 @@ def rate(key,limit,period=60):
     _attempts[key]=(start,count+1)
 
 # X-Device-Id picks the library; none means the pre-device behaviour. last_seen is touched at most every 10 minutes per device.
+# The device id is a bearer credential for that device's backup: whoever knows it can read and write it. Treat it as secret as the
+# recovery code: no API lists or returns ids (only adopt, to a code holder), and it must never be pasted into logs, chats or URLs.
 DEVICE_ID=r'^[A-Za-z0-9_-]{22}$'
 _touched={}
 async def device(request:Request):
@@ -152,12 +154,13 @@ async def device(request:Request):
     if not re.fullmatch(DEVICE_ID,dev): raise HTTPException(400,'잘못된 기기 번호입니다.')
     now=time.monotonic()
     if now-_touched.get(dev,-1e9)>600:
-        try: await sb('POST','/rest/v1/devices',json={'id':dev,'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
+        try:
+            await sb('POST','/rest/v1/devices',json={'id':dev,'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
+            if len(_touched)>2048:
+                for k in list(_touched):
+                    if now-_touched[k]>600: _touched.pop(k,None)
+            _touched[dev]=now   # only after a success: a failed touch is retried by the next request
         except Exception: pass  # last_seen is best-effort; the request's own queries report real outages
-        if len(_touched)>2048:
-            for k in list(_touched):
-                if now-_touched[k]>600: _touched.pop(k,None)
-        _touched[dev]=now
     return dev
 def backup_key(dev): return dev or 'legacy'
 
@@ -502,16 +505,22 @@ async def remove_idle_devices(cutoff):
     """Delete devices rows that nothing refers to: no backup rows, no requests, unseen since cutoff. Backup rows are never touched."""
     removed=0
     try:
-        stale=[r['id'] for r in await sb('GET','/rest/v1/devices',params={'select':'id','last_seen':'lt.'+cutoff,'limit':str(PAGE)}) or []]
-        for i in range(0,len(stale),50):
-            batch=stale[i:i+50];ids='in.('+','.join(batch)+')'
-            used={r['device_id'] for r in await sb('GET','/rest/v1/library_device_counts',params={'select':'device_id','device_id':ids}) or []}
-            used|={r['device_id'] for r in await sb('GET','/rest/v1/jobs',params={'select':'device_id','device_id':ids}) or []}
-            free=[d for d in batch if d not in used]
-            if not free: continue
-            # last_seen is checked again here: a device that opened the app since the read above stays.
-            gone=await sb('DELETE','/rest/v1/devices',params={'id':'in.('+','.join(free)+')','last_seen':'lt.'+cutoff,'select':'id'},headers={'Prefer':'return=representation'})
-            removed+=len(gone or [])
+        after=''   # keyset paging by id: stays correct while rows are deleted, and kept devices are not read again
+        while True:
+            params={'select':'id','last_seen':'lt.'+cutoff,'order':'id.asc','limit':str(PAGE)}
+            if after: params['id']='gt.'+after
+            stale=[r['id'] for r in await sb('GET','/rest/v1/devices',params=params) or []]
+            for i in range(0,len(stale),50):
+                batch=stale[i:i+50];ids='in.('+','.join(batch)+')'
+                used={r['device_id'] for r in await sb('GET','/rest/v1/library_device_counts',params={'select':'device_id','device_id':ids}) or []}
+                used|={r['device_id'] for r in await sb('GET','/rest/v1/jobs',params={'select':'device_id','device_id':ids}) or []}
+                free=[d for d in batch if d not in used]
+                if not free: continue
+                # last_seen is checked again here: a device that opened the app since the read above stays.
+                gone=await sb('DELETE','/rest/v1/devices',params={'id':'in.('+','.join(free)+')','last_seen':'lt.'+cutoff,'select':'id'},headers={'Prefer':'return=representation'})
+                removed+=len(gone or [])
+            if len(stale)<PAGE: break
+            after=stale[-1]
     except Exception as e: print('cleanup: devices not cleaned',type(e).__name__,str(e)[:200],file=sys.stderr,flush=True)
     return removed
 
@@ -554,9 +563,9 @@ async def sb_pages(path,params):
         if len(rows)<PAGE: return out
 
 @app.get('/api/library')
-async def library(token=Depends(auth),dev=Depends(device),device:str|None=None,code:str|None=None):
+async def library(request:Request,token=Depends(auth),dev=Depends(device),device:str|None=None,code:str|None=None):
     # Own library, the pre-device backup, or (with the recovery code) another device's. Another device's number alone opens nothing.
-    if code is not None: key='eq.'+(await device_by_code(token,code))['id']
+    if code is not None: key='eq.'+(await device_by_code(token,code,request))['id']
     elif device is None: key='eq.'+backup_key(dev)
     elif device=='legacy' or (dev and device==dev): key='eq.'+device
     else: raise HTTPException(400,'잘못된 기기 번호입니다.')
@@ -607,9 +616,11 @@ def own_device(dev):
     if dev is None: raise HTTPException(400,'기기 번호가 필요합니다.')
     return dev
 
-async def device_by_code(token,raw):
-    """The devices row (id,name,last_seen) for a recovery code, or 404. All code guessing shares one throttle."""
+async def device_by_code(token,raw,request):
+    """The devices row (id,name,last_seen) for a recovery code, or 404. All code guessing shares one throttle, per session and per caller IP
+    (in-memory per instance: the cross-instance limit is a Vercel Firewall rule, see README)."""
     rate('code:'+token,10)
+    rate('code-ip:'+client_ip(request),20)
     code=normalize_code(raw)
     rows=await sb('GET','/rest/v1/devices',params={'select':'id,name,last_seen','code':'eq.'+code,'limit':'1'}) if code else None
     if not rows: raise HTTPException(404,'복구 코드가 맞지 않아요.')
@@ -627,15 +638,24 @@ async def devices(token=Depends(auth),dev=Depends(device)):
     counts=await backup_counts(ids)
     me=None
     if dev:
-        rows=await sb('GET','/rest/v1/devices',params={'select':'name,code,last_seen','id':'eq.'+dev,'limit':'1'})
+        q={'select':'name,code,last_seen','id':'eq.'+dev,'limit':'1'}
+        rows=await sb('GET','/rest/v1/devices',params=q)
+        if not rows:   # the touch in device() failed or was cleaned up: create the row now (the code comes from the column default)
+            await sb('POST','/rest/v1/devices',json={'id':dev,'last_seen':'now'},headers={'Prefer':'resolution=merge-duplicates'})
+            rows=await sb('GET','/rest/v1/devices',params=q)
         if rows:
             t,p=counts.get(dev,(0,0));me={'name':rows[0]['name'],'code':rows[0]['code'],'tracks':t,'playlists':p,'last_seen':rows[0]['last_seen']}
     t,p=counts.get('legacy',(0,0))
-    return {'device':me,'legacy':{'tracks':t,'playlists':p} if t or p else None}
+    leg={'tracks':t,'playlists':p} if t or p else None
+    # Compatibility for a phone still on the previous frontend, which reads `devices`: only this device and legacy, never another device.
+    # TODO remove after 2027-02-01, once cached old bundles are gone. The current frontend ignores it.
+    old=([{'id':dev,'name':me['name'],'tracks':me['tracks'],'playlists':me['playlists'],'last_seen':me['last_seen'],'current':True}] if me else [])
+    if leg: old.append({'id':'legacy','name':'','tracks':t,'playlists':p,'last_seen':None,'current':False})
+    return {'device':me,'legacy':leg,'devices':old}
 
 @app.post('/api/devices/lookup')
-async def lookup_device(body:CodeIn,token=Depends(auth)):
-    row=await device_by_code(token,body.code)
+async def lookup_device(body:CodeIn,request:Request,token=Depends(auth)):
+    row=await device_by_code(token,body.code,request)
     t,p=(await backup_counts([row['id']])).get(row['id'],(0,0))
     return {'name':row['name'],'tracks':t,'playlists':p,'last_seen':row['last_seen']}
 
@@ -647,9 +667,9 @@ async def rename_device(body:DeviceName,token=Depends(auth),dev=Depends(device))
     return {'id':dev,'name':body.name}
 
 @app.post('/api/devices/adopt')
-async def adopt_device(body:CodeIn,token=Depends(auth),dev=Depends(device)):
+async def adopt_device(body:CodeIn,request:Request,token=Depends(auth),dev=Depends(device)):
     own_device(dev)
-    row=await device_by_code(token,body.code)
+    row=await device_by_code(token,body.code,request)
     if row['id']==dev: raise HTTPException(400,'지금 쓰는 기기의 코드예요.')
     # One database transaction (see adopt_device in supabase/2026-12-14-per-device.sql): a refused adopt changes nothing.
     try: name=await sb('POST','/rest/v1/rpc/adopt_device',json={'cur':dev,'target':row['id']})

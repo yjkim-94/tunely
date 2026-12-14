@@ -5,6 +5,7 @@ import {
   PULL_THRESHOLD,
   pullDistance,
   pullIntent,
+  pullRotation,
   shouldRefresh,
 } from "./pull.ts";
 
@@ -46,4 +47,13 @@ test("pullIntent waits for a few pixels, then splits vertical pull from the rest
   assert.equal(pullIntent(14, 12), "ignore");
   assert.equal(pullIntent(12, 12), "ignore");
   assert.equal(pullIntent(0, -12), "ignore");
+});
+
+test("pullRotation turns 180 degrees by the threshold and never when motion is reduced", () => {
+  assert.equal(pullRotation(0, false), 0);
+  assert.equal(pullRotation(PULL_THRESHOLD / 2, false), 90);
+  assert.equal(pullRotation(PULL_THRESHOLD, false), 180);
+  assert.equal(pullRotation(PULL_MAX, false), 180);
+  for (const d of [0, 20, PULL_THRESHOLD, PULL_MAX])
+    assert.equal(pullRotation(d, true), 0);
 });

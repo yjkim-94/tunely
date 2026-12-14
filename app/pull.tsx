@@ -5,6 +5,7 @@ import {
   PULL_THRESHOLD,
   pullDistance,
   pullIntent,
+  pullRotation,
   shouldRefresh,
 } from "./lib/pull.ts";
 
@@ -39,6 +40,7 @@ export function PullToRefresh({
     let y0 = 0;
     let d = 0;
     let busy = false;
+    let running = false; // onRefresh still unsettled, even after the cap ended the visible refresh
     let alive = true;
 
     const stop = () => {
@@ -51,7 +53,7 @@ export function PullToRefresh({
     };
     const onStart = (e: TouchEvent) => {
       active = false;
-      if (busy || e.touches.length !== 1 || !atTop()) return;
+      if (busy || running || e.touches.length !== 1 || !atTop()) return;
       // Any open sheet, dialog or the full player blocks it.
       if (document.querySelector("[role='dialog']")) return;
       if ((e.target as Element | null)?.closest?.(NO_PULL)) return;
@@ -98,13 +100,22 @@ export function PullToRefresh({
       busy = true;
       setPhase("refreshing");
       setDist(PULL_THRESHOLD);
-      const cap = new Promise<void>((r) => setTimeout(r, REFRESH_CAP_MS));
-      void Promise.race([refreshRef.current().catch(() => {}), cap]).then(
-        () => {
-          busy = false;
-          if (alive) stop();
-        },
-      );
+      running = true;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const cap = new Promise<void>((r) => {
+        timer = setTimeout(r, REFRESH_CAP_MS);
+      });
+      const job = refreshRef
+        .current()
+        .catch(() => {})
+        .then(() => {
+          running = false;
+        });
+      void Promise.race([job, cap]).then(() => {
+        clearTimeout(timer);
+        busy = false;
+        if (alive) stop();
+      });
     };
 
     document.addEventListener("touchstart", onStart, { passive: true });
@@ -120,27 +131,45 @@ export function PullToRefresh({
     };
   }, []);
 
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = () => setReduced(mq.matches);
+    sync();
+    mq.addEventListener("change", sync);
+    return () => mq.removeEventListener("change", sync);
+  }, []);
   const refreshing = phase === "refreshing";
   const progress = Math.min(dist / PULL_THRESHOLD, 1);
   return (
-    <div
-      className={"pull-indicator" + (phase === "pulling" ? " dragging" : "")}
-      style={
-        {
-          "--pull": `${dist}px`,
-          opacity: dist > 0 ? progress : 0,
-        } as React.CSSProperties
-      }
-      role="status"
-    >
-      {refreshing && <span className="sr-only">새로 고치는 중이에요</span>}
-      <RefreshCw
-        size={20}
-        className={refreshing ? "spin" : undefined}
-        style={
-          refreshing ? undefined : { transform: `rotate(${progress * 180}deg)` }
+    <>
+      <span role="status" className="sr-only">
+        {refreshing ? "새로 고치는 중이에요" : ""}
+      </span>
+      <div
+        className={
+          "pull-indicator" +
+          (phase === "pulling" ? " dragging" : "") +
+          (refreshing ? " refreshing" : "")
         }
-      />
-    </div>
+        style={
+          {
+            "--pull": `${dist}px`,
+            opacity: dist > 0 ? progress : 0,
+          } as React.CSSProperties
+        }
+        aria-hidden="true"
+      >
+        <RefreshCw
+          size={20}
+          className={refreshing ? "spin" : undefined}
+          style={
+            refreshing || reduced
+              ? undefined
+              : { transform: `rotate(${pullRotation(dist, reduced)}deg)` }
+          }
+        />
+      </div>
+    </>
   );
 }
