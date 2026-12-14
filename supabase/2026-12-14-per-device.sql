@@ -51,6 +51,13 @@ alter table jobs               add column if not exists device_id text;
 alter table push_subscriptions add column if not exists device_id text;
 create index if not exists jobs_device_id_idx on jobs (device_id);
 
+-- The existing one-active-request-per-song index becomes one per song *per device*, so two
+-- devices can ask for the same song. Requests without a device (old app versions) still share
+-- one slot ('' for NULL), as before.
+create unique index if not exists jobs_active_video_device on jobs (coalesce(device_id, ''), video_id)
+  where status in ('queued', 'processing', 'ready');
+drop index if exists jobs_active_video;
+
 -- 4) 기기별 곡·재생목록 수 (GET /api/devices용). PostgREST 1000행 제한을 피하려고 DB에서 센다.
 -- security_invoker: 보기를 부르는 사람의 권한(RLS)이 기본 표와 똑같이 적용된다.
 create or replace view library_device_counts with (security_invoker = true) as
