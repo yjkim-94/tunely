@@ -346,7 +346,8 @@ main {
   bottom: calc(var(--nav-clearance) + 88px);
 }
 .toast.over-player {
-  top: calc(env(safe-area-inset-top) + 12px);
+  /* below the close / more buttons at the top of the full player */
+  top: calc(env(safe-area-inset-top) + 72px);
   bottom: auto;
 }
 /* PC 저장 N: shortcut to the save queue (DESIGN.md 8.7) */

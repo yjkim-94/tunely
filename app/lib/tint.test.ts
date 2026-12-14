@@ -31,3 +31,11 @@ test("dominant colour wins over a small accent", () => {
   const [r, g, b] = [1, 3, 5].map((i) => parseInt(t.bg.slice(i, i + 2), 16));
   assert.ok(g > r && b > r);
 });
+
+test("bg keeps a margin over 4.5:1 so text stays readable through glass", () => {
+  for (const hex of ["#22305a", "#fff3b0", "#8ecae6", "#ff5d8f", "#0f3d3e"]) {
+    const t = pickTint(solid(hex))!;
+    assert.ok(contrast(t.bg, t.ink) >= 6, `${hex} → ${t.bg}`);
+    assert.ok(contrast(t.bg, t.ink2) >= 5, `${hex} ink2`);
+  }
+});

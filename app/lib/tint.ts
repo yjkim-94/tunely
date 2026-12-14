@@ -1,5 +1,8 @@
 // Cover colour extraction. Pure (no DOM) so it runs under `node --test`.
 // This file computes colours, so it is exempt from the "no colour literals" rule.
+const BG_CONTRAST = 6;
+const INK2_CONTRAST = 5;
+
 export type Tint = { bg: string; ink: string; ink2: string; accent: string };
 
 export const DEFAULT_TINT: Tint = {
@@ -93,9 +96,11 @@ export function pickTint(rgba: ArrayLike<number>): Tint | null {
   if (!top) return null;
 
   const [h, s, l0] = top.hsl;
+  // Text sits on translucent glass over this colour, so keep a margin over the 4.5:1
+  // minimum (DESIGN.md 3.3): 6:1 for --cover-ink, 5:1 for --cover-ink-2.
   let l = Math.min(l0, 0.45);
   let bg = toHex(hslToRgb([h, s, l]));
-  while (contrast(bg, "#ffffff") < 4.5 && l > 0) {
+  while (contrast(bg, "#ffffff") < BG_CONTRAST && l > 0) {
     l = Math.max(0, l - 0.02);
     bg = toHex(hslToRgb([h, s, l]));
   }
@@ -105,7 +110,7 @@ export function pickTint(rgba: ArrayLike<number>): Tint | null {
   const bgRgb = fromHex(bg);
   const mixWhite = (k: number) => toHex(bgRgb.map((v) => v + (255 - v) * k) as RGB);
   let ink2 = mixWhite(w);
-  while (contrast(bg, ink2) < 4.5 && w < 1) {
+  while (contrast(bg, ink2) < INK2_CONTRAST && w < 1) {
     w = Math.min(1, w + 0.02);
     ink2 = mixWhite(w);
   }
