@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   insertIds,
   pickNext,
+  prefetchNextId,
   restoreQueue,
   restoreRemoved,
   reshuffleOrder,
@@ -131,4 +132,16 @@ test("restoreQueue: new and old save formats", () => {
   const old = restoreQueue({ id: "b", queue: ["a", "b", "c"], shuffle: true }, zero);
   assert.equal(old.queue[0], "b");
   assert.deepEqual(old.base, ["a", "b", "c"]);
+});
+
+test("prefetchNextId follows next(): next song, repeat-one, queue end, repeat all", () => {
+  const ids = ["a", "b", "c"];
+  assert.equal(prefetchNextId(ids, "a", "off"), "b");
+  assert.equal(prefetchNextId(ids, "b", "all"), "c");
+  assert.equal(prefetchNextId(ids, "c", "off"), undefined);
+  assert.equal(prefetchNextId(ids, "c", "all"), "a");
+  assert.equal(prefetchNextId(ids, "b", "one"), "b");
+  assert.equal(prefetchNextId([], "a", "all"), undefined);
+  assert.equal(prefetchNextId(ids, undefined, "off"), "a");
+  assert.equal(prefetchNextId(ids, "zzz", "off"), "a");
 });

@@ -131,3 +131,19 @@ export function restoreQueue(
   }
   return { queue: s.queue, base: s.base ?? s.queue };
 }
+/**
+ * Song worth loading into memory ahead of time: what next() would play after the current one
+ * ends. Repeat-one: the same song; queue end with repeat off: none; repeat all: the first one
+ * (a reshuffled round may pick another, which only costs a missed prefetch).
+ */
+export function prefetchNextId(
+  ids: string[],
+  cur: string | undefined,
+  repeat: "off" | "all" | "one",
+): string | undefined {
+  if (!ids.length) return undefined;
+  if (repeat === "one") return cur;
+  const i = ids.indexOf(cur || "") + 1;
+  if (i < ids.length) return ids[i];
+  return repeat === "all" ? ids[0] : undefined;
+}
