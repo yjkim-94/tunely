@@ -1,0 +1,238 @@
+/* ---------- base ---------- */
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  background-color: var(--desk);
+  background-image: var(--lamp);
+  background-attachment: fixed;
+  color: var(--on-desk);
+  font-family: var(--font-body);
+  font-size: var(--text-md);
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+}
+button,
+input,
+select {
+  font: inherit;
+  color: inherit;
+}
+button,
+a,
+input,
+select {
+  -webkit-tap-highlight-color: transparent;
+}
+button {
+  cursor: pointer;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+  box-shadow: none !important;
+}
+input,
+select {
+  background: var(--paper);
+  color: var(--ink);
+  border: var(--line);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  min-height: 44px;
+  min-width: 0;
+  font-size: 16px; /* iOS does not zoom inputs at 16px+ */
+}
+input::placeholder {
+  color: var(--ink-soft);
+}
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 20px;
+  height: 20px;
+  min-height: 0;
+  flex-shrink: 0;
+}
+:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 2px;
+}
+.content :focus-visible,
+.dialog :focus-visible,
+.full-player :focus-visible {
+  outline-color: var(--ink);
+}
+.sidebar :focus-visible,
+.topbar :focus-visible,
+.mobile-nav :focus-visible {
+  outline-color: var(--on-desk);
+}
+a {
+  color: inherit;
+  text-decoration: none;
+}
+h1,
+h2,
+h3,
+p {
+  margin: 0;
+}
+h1,
+h2,
+h3 {
+  text-wrap: balance;
+}
+h1 {
+  font-family: var(--font-title);
+  font-weight: var(--title-weight);
+  font-size: var(--text-display);
+  line-height: 1.1;
+}
+small {
+  font-size: var(--text-sm);
+  color: var(--ink-soft);
+  line-height: 1.45;
+}
+svg {
+  flex-shrink: 0;
+}
+.title-font {
+  font-family: var(--font-title);
+  font-weight: var(--title-weight);
+}
+
+/* hand-drawn icons (DESIGN.md §7) */
+.hand-icon .f {
+  fill: currentColor;
+  fill-opacity: 0.22;
+}
+.hand-icon.solid .f {
+  fill-opacity: 1;
+}
+.hand-icon .d {
+  fill: currentColor;
+  stroke: none;
+}
+.hand-ghost {
+  opacity: 0.33;
+  transform: translate(0.35px, 0.25px);
+  filter: url(#tunely-wob2);
+}
+.hand-main {
+  filter: url(#tunely-wob1);
+}
+
+/* ---------- buttons ---------- */
+.primary,
+.secondary {
+  border-radius: var(--radius-md);
+  padding: 0 var(--space-4);
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  font-size: var(--text-md);
+  font-weight: 600;
+  white-space: nowrap;
+  border: var(--line);
+  box-shadow: var(--shadow-sm);
+  transition:
+    transform var(--dur-press) var(--ease),
+    box-shadow var(--dur-press) var(--ease);
+}
+.primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+.secondary {
+  background: var(--paper);
+  color: var(--ink);
+}
+.primary:active:not(:disabled),
+.secondary:active:not(:disabled),
+.play-button:active,
+.banner-play:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 var(--shadow);
+}
+.wide {
+  width: 100%;
+}
+.text-button {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  display: inline-flex;
+  gap: var(--space-1);
+  align-items: center;
+  min-height: 44px;
+  padding: 0 var(--space-2);
+  color: var(--accent-text);
+  white-space: nowrap;
+}
+.text-button:active {
+  opacity: 0.7;
+}
+.text-button.danger,
+.danger {
+  color: var(--danger) !important;
+}
+.icon {
+  width: 44px;
+  height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--ink);
+  position: relative;
+  transition: color var(--dur-state) var(--ease);
+}
+.icon:active {
+  opacity: 0.7;
+}
+.icon.subtle {
+  color: var(--ink-soft);
+}
+.icon.active {
+  color: var(--accent-text);
+}
+/* "ON" stamp under an active toggle (DESIGN.md §8.1) */
+.stamp {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  transform: translateX(-50%) rotate(-6deg);
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: var(--line-thin);
+  border-radius: var(--radius-xs);
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  padding: 2px 3px;
+  pointer-events: none;
+}
+.spin {
+  animation: spin 1.1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
