@@ -917,6 +917,21 @@ export default function Home() {
   useEffect(() => {
     if (!current || !audio.current) return;
     const a = audio.current;
+    const ho = handoff.current;
+    handoff.current = undefined;
+    if (ho && ho.id === current.id && srcFor.current === current.id) {
+      // next() already put this song on the element and started it (see handOff).
+      loadFailed.current = undefined;
+      pfEpoch.current++;
+      clearTimeout(pfTimer.current);
+      curMem.current = { id: current.id, blob: ho.blob };
+      pfArmed.current = !a.paused;
+      if (pfArmed.current) armPrefetch();
+      plog("load-start", { id: current.id, handoff: 1 });
+      return () => {
+        if (!handoff.current) a.pause();
+      };
+    }
     let alive = true;
     const loadStarted = Date.now();
     loadFailed.current = undefined;
@@ -958,7 +973,8 @@ export default function Home() {
       });
     return () => {
       alive = false;
-      a.pause();
+      // A handoff has already started the next song on this element: do not pause it.
+      if (!handoff.current) a.pause();
     };
   }, [current?.id, auth, ready]);
   // --- Prefetch: keep the next song in memory (one entry) while the current one plays. ---
@@ -1156,6 +1172,8 @@ export default function Home() {
   };
   // srcFor: song whose source was last put on the element; loadedId: song whose metadata loaded.
   const srcFor = useRef<string>(undefined);
+  // Song next() switched to directly (handOff); the load effect then leaves the element alone.
+  const handoff = useRef<{ id: string; blob: Blob } | undefined>(undefined);
   const loadedId = useRef<string>(undefined);
   /** Load the current song again from the DB and play it from the start (after a failed load). */
   const retryLoad = (id: string) => {
@@ -1308,6 +1326,52 @@ export default function Home() {
     if (wasPlaying || loadNext || loadPending)
       setNotice("수면 타이머로 멈췄어요");
   };
+  /**
+   * End of a song with the next one already in memory: switch the source and call play() right
+   * here, in the same task. iOS keeps a page in the background (another app open, screen locked)
+   * alive only while its audio plays; the normal path (state -> effect -> load -> play) leaves a
+   * gap in which the page can be suspended, so the next song never starts.
+   */
+  const handOff = (a: HTMLAudioElement, t: Meta, blob: Blob) => {
+    prefetched.current = undefined;
+    const old = blobUrl.current;
+    blobUrl.current = URL.createObjectURL(blob);
+    handoff.current = { id: t.id, blob };
+    playOnLoad.current = false;
+    seekRef.current = null;
+    a.src = blobUrl.current;
+    srcFor.current = t.id;
+    a.playbackRate = savedRef.current.speed;
+    if (old) URL.revokeObjectURL(old);
+    const r = trackRange(t);
+    if (r.trimmed)
+      a.addEventListener(
+        "loadedmetadata",
+        () => {
+          if (srcFor.current === t.id && a.currentTime < r.start - 0.05)
+            a.currentTime = r.start;
+        },
+        { once: true },
+      );
+    plog("handoff", { from: current?.id, to: t.id });
+    void a.play().catch((e: unknown) => {
+      const err = e as { name?: string; message?: string };
+      if (err?.name === "AbortError") return;
+      stopStall();
+      plog("play-rejected", {
+        id: t.id,
+        name: err?.name,
+        msg: String(err?.message || "").slice(0, 120),
+      });
+      setNotice("재생 버튼을 눌러 주세요.");
+    });
+    // Watchdog in case it never reaches `playing` (onPlaying stops it).
+    stallRetries.current = 0;
+    stallWatch.current = true;
+    armStall();
+    posRef.current = 0;
+    setCurrent(t);
+  };
   const next = useCallback(
     (delta = 1, ended = false) => {
       const ids = queueRef.current.filter((id) =>
@@ -1384,10 +1448,14 @@ export default function Home() {
         to: t?.id,
         q: ids.length,
       });
-      if (t) {
-        playOnLoad.current = true;
-        void playTrack(t);
+      if (!t) return;
+      const pf = prefetched.current;
+      if (ended && a && pf && pf.id === t.id && t.id !== current?.id) {
+        handOff(a, t, pf.blob);
+        return;
       }
+      playOnLoad.current = true;
+      void playTrack(t);
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [tracks, current, repeat, playTrack, trimFor, applyQueue],
@@ -2614,6 +2682,7 @@ export default function Home() {
       stopForSleep();
       return true;
     }
+    if (srcFor.current !== current?.id) return false; // handoff not rendered yet
     // Last 10 seconds fade out where the platform lets us change the volume.
     const gain =
       sl?.mode === "time" && canFadeRef.current
@@ -4145,7 +4214,8 @@ export default function Home() {
             dur: Math.round(a.duration * 10) / 10,
             autoplay: playOnLoad.current,
           });
-          if (!playOnLoad.current) stopStall();
+          // (a handoff already called play(): keep its watchdog)
+          if (!playOnLoad.current && a.paused) stopStall();
           if (playOnLoad.current) {
             playOnLoad.current = false;
             void a.play().catch((e: unknown) => {
@@ -4167,6 +4237,8 @@ export default function Home() {
           const a = audio.current;
           if (!a) return;
           if (a.readyState < 1 || a.error) return;
+          // Right after a handoff, until `current` catches up: not this song's range/position.
+          if (srcFor.current !== current?.id) return;
           if (!checkRange()) armEndTimer(a);
           countPlay(a);
           lastGood.current = a.currentTime;
