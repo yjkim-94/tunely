@@ -531,7 +531,12 @@ export default function Home() {
     setSortState(v);
     void setSetting("library-sort", v);
   };
-  const audio = useRef<HTMLAudioElement>(null),
+  // Two <audio> elements: `audio` is the active one, the other (spare) holds the next song,
+  // loaded ahead, so the song change at a track end needs no new load (see handOff).
+  const audio = useRef<HTMLAudioElement | null>(null),
+    elA = useRef<HTMLAudioElement | null>(null),
+    elB = useRef<HTMLAudioElement | null>(null),
+    spareFor = useRef<{ id: string; url: string } | undefined>(undefined),
     blobUrl = useRef<string | undefined>(undefined),
     abort = useRef<AbortController | undefined>(undefined),
     searchAbort = useRef<AbortController | undefined>(undefined),
@@ -943,6 +948,7 @@ export default function Home() {
     const pf = prefetched.current;
     prefetched.current = undefined;
     const hit = pf && pf.id === current.id ? pf.blob : undefined;
+    dropSpare();
     curMem.current = undefined;
     pfArmed.current = false;
     plog("load-start", { id: current.id, parts: current.parts || 0 });
@@ -1031,12 +1037,45 @@ export default function Home() {
         return skip("stale");
       prefetched.current = { id, blob: copy };
       plog("prefetch", { id, ms: Date.now() - t0, bytes: copy.size });
+      armSpare(id, copy);
     } catch {
       skip("error");
     } finally {
       clearTimeout(release);
       if (prefetching.current === mine) prefetching.current = undefined;
     }
+  };
+  const spareEl = () =>
+    audio.current === elA.current ? elB.current : elA.current;
+  const dropSpare = () => {
+    const sp = spareFor.current;
+    spareFor.current = undefined;
+    const el = spareEl();
+    if (el && sp) {
+      el.removeAttribute("src");
+      el.load();
+    }
+    if (sp) URL.revokeObjectURL(sp.url);
+  };
+  /** Put the prefetched next song on the spare element and let it load (paused). */
+  const armSpare = (id: string, blob: Blob) => {
+    const el = spareEl();
+    if (!el || spareFor.current?.id === id) return;
+    dropSpare();
+    const url = URL.createObjectURL(blob);
+    spareFor.current = { id, url };
+    el.preload = "auto";
+    el.src = url;
+    el.load();
+    const t0 = Date.now();
+    el.addEventListener(
+      "canplaythrough",
+      () => {
+        if (spareFor.current?.url === url)
+          plog("spare-ready", { id, ms: Date.now() - t0 });
+      },
+      { once: true },
+    );
   };
   const runPrefetchRef = useRef(runPrefetch);
   runPrefetchRef.current = runPrefetch;
@@ -1334,6 +1373,62 @@ export default function Home() {
    */
   const handOff = (a: HTMLAudioElement, t: Meta, blob: Blob) => {
     prefetched.current = undefined;
+    const sp = spareEl();
+    if (sp && spareFor.current?.id === t.id) {
+      // Already loaded on the spare element: switch elements and only call play().
+      const url = spareFor.current.url;
+      spareFor.current = undefined;
+      plog("handoff", {
+        from: current?.id,
+        to: t.id,
+        spare: 1,
+        rs: sp.readyState,
+      });
+      a.pause();
+      const old = blobUrl.current;
+      blobUrl.current = url;
+      audio.current = sp;
+      handoff.current = { id: t.id, blob };
+      playOnLoad.current = false;
+      seekRef.current = null;
+      srcFor.current = t.id;
+      advanced.current = false;
+      sp.volume = 1;
+      sp.playbackRate = savedRef.current.speed;
+      const r = trackRange(t);
+      const applyMeta = () => {
+        if (audio.current !== sp || srcFor.current !== t.id) return;
+        loadedId.current = t.id;
+        setDuration(Number.isFinite(sp.duration) ? sp.duration : 0);
+        if (r.trimmed && sp.currentTime < r.start - 0.05)
+          sp.currentTime = r.start;
+      };
+      if (sp.readyState >= 1) {
+        if (sp.currentTime > 0 && !r.trimmed) sp.currentTime = 0;
+        applyMeta();
+      } else sp.addEventListener("loadedmetadata", applyMeta, { once: true });
+      void sp.play().catch((e: unknown) => {
+        const err = e as { name?: string; message?: string };
+        if (err?.name === "AbortError") return;
+        stopStall();
+        plog("play-rejected", {
+          id: t.id,
+          name: err?.name,
+          msg: String(err?.message || "").slice(0, 120),
+        });
+        setNotice("재생 버튼을 눌러 주세요.");
+      });
+      // Free the old element (its events are ignored now that it is not `audio`).
+      a.removeAttribute("src");
+      a.load();
+      if (old) URL.revokeObjectURL(old);
+      stallRetries.current = 0;
+      stallWatch.current = true;
+      armStall();
+      posRef.current = 0;
+      setCurrent(t);
+      return;
+    }
     const old = blobUrl.current;
     blobUrl.current = URL.createObjectURL(blob);
     handoff.current = { id: t.id, blob };
@@ -2959,6 +3054,186 @@ export default function Home() {
         {toast}
       </div>
     );
+  // Events of both <audio> elements; only the active one (`audio`) is handled.
+  const audioHandlers = {
+    onPlay: () => setPlaying(true),
+    onPlaying: () => {
+      stopStall();
+      if (!pfArmed.current) {
+        pfArmed.current = true;
+        armPrefetch();
+      }
+      plog("playing", {
+        id: current?.id,
+        at: Math.round((audio.current?.currentTime || 0) * 10) / 10,
+      });
+    },
+    onWaiting: () => {
+      armStall();
+      const a = audio.current;
+      plog("waiting", {
+        id: current?.id,
+        at: a && Math.round(a.currentTime * 10) / 10,
+        dur: a && Math.round(a.duration * 10) / 10,
+      });
+    },
+    onStalled: () => {
+      armStall();
+      const a = audio.current;
+      plog("stalled", {
+        id: current?.id,
+        at: a && Math.round(a.currentTime * 10) / 10,
+        dur: a && Math.round(a.duration * 10) / 10,
+      });
+    },
+    onPause: () => {
+      const a = audio.current;
+      stopStall();
+      if (a)
+        plog("pause", {
+          id: current?.id,
+          at: Math.round(a.currentTime * 10) / 10,
+          dur: Math.round(a.duration * 10) / 10,
+          ended: a.ended,
+          nearEnd:
+            Number.isFinite(a.duration) && a.duration - a.currentTime < 2,
+        });
+      setPlaying(false);
+      persistPos();
+    },
+    onLoadedMetadata: () => {
+      const a = audio.current;
+      if (!a) return;
+      advanced.current = false;
+      setDuration(Number.isFinite(a.duration) ? a.duration : 0);
+      const loaded = srcFor.current;
+      loadedId.current = loaded;
+      // A late loadedmetadata of a skipped song must not use up playOnLoad/seek/range of this one.
+      if (loaded !== current?.id) return;
+      loadFailed.current = undefined;
+      // The length goes to `meta`, so writing it never touches the playing audio record.
+      if (
+        current &&
+        loaded === current.id &&
+        !current.duration &&
+        Number.isFinite(a.duration)
+      )
+        void updateMeta(current.id, { duration: a.duration })
+          .then(() => syncCurrent(current.id))
+          .then(refresh)
+          .catch(() => {});
+      if (seekRef.current !== null) {
+        a.currentTime = seekRef.current;
+        seekRef.current = null;
+      }
+      const r = trackRange(current, a.duration);
+      if (
+        r.trimmed &&
+        !(trimFor && trimFor.id === current?.id) &&
+        (a.currentTime < r.start - 0.05 || a.currentTime >= r.end - 0.5)
+      )
+        a.currentTime = r.start;
+      plog("loadedmetadata", {
+        id: current?.id,
+        dur: Math.round(a.duration * 10) / 10,
+        autoplay: playOnLoad.current,
+      });
+      // (a handoff already called play(): keep its watchdog)
+      if (!playOnLoad.current && a.paused) stopStall();
+      if (playOnLoad.current) {
+        playOnLoad.current = false;
+        void a.play().catch((e: unknown) => {
+          const err = e as { name?: string; message?: string };
+          if (err?.name === "AbortError") return; // a watchdog retry swapped the source
+          stopStall();
+          plog("play-rejected", {
+            id: current?.id,
+            name: err?.name,
+            msg: String(err?.message || "").slice(0, 120),
+          });
+          setNotice("재생 버튼을 눌러 주세요.");
+        });
+        stallWatch.current = true; // play() has run: the element is no longer paused
+        armStall();
+      }
+    },
+    onTimeUpdate: () => {
+      const a = audio.current;
+      if (!a) return;
+      if (a.readyState < 1 || a.error) return;
+      // Right after a handoff, until `current` catches up: not this song's range/position.
+      if (srcFor.current !== current?.id) return;
+      if (!checkRange()) armEndTimer(a);
+      countPlay(a);
+      lastGood.current = a.currentTime;
+      notePos(a.currentTime);
+      if (Date.now() - lastSave.current > 15000) persistPos();
+      if (
+        "mediaSession" in navigator &&
+        Number.isFinite(a.duration) &&
+        a.duration > 0
+      ) {
+        try {
+          const { enforce: on, start, end } = enforceRef.current;
+          const d = on ? end - start : a.duration;
+          navigator.mediaSession.setPositionState({
+            duration: d,
+            position: Math.min(
+              Math.max(0, a.currentTime - (on ? start : 0)),
+              d,
+            ),
+            playbackRate: a.playbackRate,
+          });
+        } catch {}
+      }
+    },
+    onEnded: () => {
+      const a = audio.current;
+      plog("ended", {
+        id: current?.id,
+        at: a && Math.round(a.currentTime * 10) / 10,
+        dur: a && Math.round(a.duration * 10) / 10,
+      });
+      next(1, true);
+    },
+    onError: () => {
+      plog("error", {
+        id: current?.id,
+        code: audio.current?.error?.code,
+        retried: audioRetried.current,
+      });
+      if (!current) return;
+      // The source is being swapped for another song: not an error of this one.
+      if (srcFor.current !== current.id) return;
+      // A stale Blob URL (see reloadAudio) looks like a format error: retry once from the DB.
+      if (!audioRetried.current) {
+        audioRetried.current = true;
+        // The element has already lost its position; use the last saved one.
+        const id = current.id;
+        reloadAudio(id, { at: lastGood.current, play: true }).catch((e) => {
+          loadFailed.current = id;
+          setNotice(errorText(e));
+        });
+        return;
+      }
+      loadFailed.current = current.id;
+      setNotice("이 오디오를 재생할 수 없습니다. 파일 형식을 확인해 주세요.");
+    },
+    onCanPlay: () => {
+      audioRetried.current = false;
+    },
+  };
+  const audioEvents = Object.fromEntries(
+    Object.entries(audioHandlers).map(([k, h]) => [
+      k,
+      (e: React.SyntheticEvent<HTMLAudioElement>) => {
+        if (e.currentTarget === audio.current) (h as () => void)();
+      },
+    ]),
+  ) as Record<
+    keyof typeof audioHandlers,
+    React.ReactEventHandler<HTMLAudioElement>
+  >;
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -4129,178 +4404,15 @@ export default function Home() {
         </div>
       </main>
       <audio
-        ref={audio}
+        ref={(el) => {
+          elA.current = el;
+          if (!audio.current) audio.current = el;
+        }}
         preload="metadata"
         playsInline
-        onPlay={() => setPlaying(true)}
-        onPlaying={() => {
-          stopStall();
-          if (!pfArmed.current) {
-            pfArmed.current = true;
-            armPrefetch();
-          }
-          plog("playing", {
-            id: current?.id,
-            at: Math.round((audio.current?.currentTime || 0) * 10) / 10,
-          });
-        }}
-        onWaiting={() => {
-          armStall();
-          const a = audio.current;
-          plog("waiting", {
-            id: current?.id,
-            at: a && Math.round(a.currentTime * 10) / 10,
-            dur: a && Math.round(a.duration * 10) / 10,
-          });
-        }}
-        onStalled={() => {
-          armStall();
-          const a = audio.current;
-          plog("stalled", {
-            id: current?.id,
-            at: a && Math.round(a.currentTime * 10) / 10,
-            dur: a && Math.round(a.duration * 10) / 10,
-          });
-        }}
-        onPause={() => {
-          const a = audio.current;
-          stopStall();
-          if (a)
-            plog("pause", {
-              id: current?.id,
-              at: Math.round(a.currentTime * 10) / 10,
-              dur: Math.round(a.duration * 10) / 10,
-              ended: a.ended,
-              nearEnd:
-                Number.isFinite(a.duration) && a.duration - a.currentTime < 2,
-            });
-          setPlaying(false);
-          persistPos();
-        }}
-        onLoadedMetadata={() => {
-          const a = audio.current;
-          if (!a) return;
-          advanced.current = false;
-          setDuration(Number.isFinite(a.duration) ? a.duration : 0);
-          const loaded = srcFor.current;
-          loadedId.current = loaded;
-          // A late loadedmetadata of a skipped song must not use up playOnLoad/seek/range of this one.
-          if (loaded !== current?.id) return;
-          loadFailed.current = undefined;
-          // The length goes to `meta`, so writing it never touches the playing audio record.
-          if (
-            current &&
-            loaded === current.id &&
-            !current.duration &&
-            Number.isFinite(a.duration)
-          )
-            void updateMeta(current.id, { duration: a.duration })
-              .then(() => syncCurrent(current.id))
-              .then(refresh)
-              .catch(() => {});
-          if (seekRef.current !== null) {
-            a.currentTime = seekRef.current;
-            seekRef.current = null;
-          }
-          const r = trackRange(current, a.duration);
-          if (
-            r.trimmed &&
-            !(trimFor && trimFor.id === current?.id) &&
-            (a.currentTime < r.start - 0.05 || a.currentTime >= r.end - 0.5)
-          )
-            a.currentTime = r.start;
-          plog("loadedmetadata", {
-            id: current?.id,
-            dur: Math.round(a.duration * 10) / 10,
-            autoplay: playOnLoad.current,
-          });
-          // (a handoff already called play(): keep its watchdog)
-          if (!playOnLoad.current && a.paused) stopStall();
-          if (playOnLoad.current) {
-            playOnLoad.current = false;
-            void a.play().catch((e: unknown) => {
-              const err = e as { name?: string; message?: string };
-              if (err?.name === "AbortError") return; // a watchdog retry swapped the source
-              stopStall();
-              plog("play-rejected", {
-                id: current?.id,
-                name: err?.name,
-                msg: String(err?.message || "").slice(0, 120),
-              });
-              setNotice("재생 버튼을 눌러 주세요.");
-            });
-            stallWatch.current = true; // play() has run: the element is no longer paused
-            armStall();
-          }
-        }}
-        onTimeUpdate={() => {
-          const a = audio.current;
-          if (!a) return;
-          if (a.readyState < 1 || a.error) return;
-          // Right after a handoff, until `current` catches up: not this song's range/position.
-          if (srcFor.current !== current?.id) return;
-          if (!checkRange()) armEndTimer(a);
-          countPlay(a);
-          lastGood.current = a.currentTime;
-          notePos(a.currentTime);
-          if (Date.now() - lastSave.current > 15000) persistPos();
-          if (
-            "mediaSession" in navigator &&
-            Number.isFinite(a.duration) &&
-            a.duration > 0
-          ) {
-            try {
-              const { enforce: on, start, end } = enforceRef.current;
-              const d = on ? end - start : a.duration;
-              navigator.mediaSession.setPositionState({
-                duration: d,
-                position: Math.min(
-                  Math.max(0, a.currentTime - (on ? start : 0)),
-                  d,
-                ),
-                playbackRate: a.playbackRate,
-              });
-            } catch {}
-          }
-        }}
-        onEnded={() => {
-          const a = audio.current;
-          plog("ended", {
-            id: current?.id,
-            at: a && Math.round(a.currentTime * 10) / 10,
-            dur: a && Math.round(a.duration * 10) / 10,
-          });
-          next(1, true);
-        }}
-        onError={() => {
-          plog("error", {
-            id: current?.id,
-            code: audio.current?.error?.code,
-            retried: audioRetried.current,
-          });
-          if (!current) return;
-          // The source is being swapped for another song: not an error of this one.
-          if (srcFor.current !== current.id) return;
-          // A stale Blob URL (see reloadAudio) looks like a format error: retry once from the DB.
-          if (!audioRetried.current) {
-            audioRetried.current = true;
-            // The element has already lost its position; use the last saved one.
-            const id = current.id;
-            reloadAudio(id, { at: lastGood.current, play: true }).catch((e) => {
-              loadFailed.current = id;
-              setNotice(errorText(e));
-            });
-            return;
-          }
-          loadFailed.current = current.id;
-          setNotice(
-            "이 오디오를 재생할 수 없습니다. 파일 형식을 확인해 주세요.",
-          );
-        }}
-        onCanPlay={() => {
-          audioRetried.current = false;
-        }}
+        {...audioEvents}
       />
+      <audio ref={elB} preload="auto" playsInline {...audioEvents} />
       {current && (
         <div className="mini-player glass glass-tint" style={tintStyle(tint)}>
           <span className="glass-rim" aria-hidden="true" />
