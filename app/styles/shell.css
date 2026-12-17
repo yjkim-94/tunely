@@ -448,6 +448,13 @@ main {
   align-items: center;
   margin-top: var(--space-5);
   gap: var(--space-3);
+  /* Stays at the bottom while a tall dialog scrolls, flush with its bottom padding. */
+  position: sticky;
+  bottom: calc(-1 * var(--space-5));
+  margin-bottom: calc(-1 * var(--space-5));
+  padding: var(--space-3) 0 var(--space-5);
+  background: var(--surface);
+  z-index: 1;
 }
 .list-choice {
   display: flex;
