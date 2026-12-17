@@ -2791,7 +2791,32 @@ export default function Home() {
   // Swipe a queue row left to show its delete button (one row at a time).
   const [swipedId, setSwipedId] = useState<string>();
   useEffect(() => setSwipedId(undefined), [expanded, queueSelection]);
-  const queueSwipe = useRef<{ id: string; x: number; y: number } | null>(null);
+  const queueSwipe = useRef<{
+    id: string;
+    x: number;
+    y: number;
+    lx: number;
+    ly: number;
+  } | null>(null);
+  // iOS cancels the touch (touchcancel) once it claims the move for itself: a native,
+  // non-passive touchmove takes clearly horizontal moves away from it.
+  const upNextRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = upNextRef.current;
+    if (!el) return;
+    const move = (e: TouchEvent) => {
+      const p = queueSwipe.current;
+      const t = e.touches[0];
+      if (!p || !t || e.touches.length !== 1) return;
+      p.lx = t.clientX;
+      p.ly = t.clientY;
+      const dx = Math.abs(t.clientX - p.x);
+      if (dx > 8 && dx > Math.abs(t.clientY - p.y) && e.cancelable)
+        e.preventDefault();
+    };
+    el.addEventListener("touchmove", move, { passive: false });
+    return () => el.removeEventListener("touchmove", move);
+  }, [expanded, current?.id]);
   const swipeHandled = useRef(false);
   const queueSwipeEnd = (id: string, x: number, y: number, src: string) => {
     const p = queueSwipe.current;
@@ -2799,7 +2824,8 @@ export default function Home() {
     if (!p || p.id !== id) return;
     const dx = x - p.x;
     const dy = y - p.y;
-    if (Math.abs(dx) > 20) plog("queue-swipe", { src, dx: Math.round(dx), dy: Math.round(dy) });
+    if (Math.abs(dx) > 20 || src === "cancel")
+      plog("queue-swipe", { src, dx: Math.round(dx), dy: Math.round(dy) });
     if (Math.abs(dx) > 40 && Math.abs(dx) > 2 * Math.abs(dy)) {
       swipeHandled.current = true;
       setSwipedId(dx < 0 && id !== current?.id ? id : undefined);
@@ -2811,20 +2837,33 @@ export default function Home() {
       if (queueSelection || e.touches.length !== 1) return;
       swipeHandled.current = false;
       const t = e.touches[0];
-      queueSwipe.current = { id, x: t.clientX, y: t.clientY };
+      queueSwipe.current = {
+        id,
+        x: t.clientX,
+        y: t.clientY,
+        lx: t.clientX,
+        ly: t.clientY,
+      };
     },
     onTouchEnd(e: React.TouchEvent) {
       const t = e.changedTouches[0];
       if (t) queueSwipeEnd(id, t.clientX, t.clientY, "touch");
     },
     onTouchCancel() {
-      if (queueSwipe.current) plog("queue-swipe", { src: "touch", cancel: 1 });
-      queueSwipe.current = null;
+      // Judge from the last move seen before iOS cancelled the touch.
+      const p = queueSwipe.current;
+      if (p) queueSwipeEnd(id, p.lx, p.ly, "cancel");
     },
     onPointerDown(e: React.PointerEvent) {
       if (e.pointerType !== "mouse" || e.button !== 0 || queueSelection) return;
       swipeHandled.current = false;
-      queueSwipe.current = { id, x: e.clientX, y: e.clientY };
+      queueSwipe.current = {
+        id,
+        x: e.clientX,
+        y: e.clientY,
+        lx: e.clientX,
+        ly: e.clientY,
+      };
     },
     onPointerUp(e: React.PointerEvent) {
       if (e.pointerType === "mouse") queueSwipeEnd(id, e.clientX, e.clientY, "mouse");
@@ -4953,7 +4992,7 @@ export default function Home() {
               재생목록에 추가
             </button>
             {upcomingTracks[0] && <p className="next-title">다음 곡 · {upcomingTracks[0].title}</p>}
-            <div className="up-next">
+            <div className="up-next" ref={upNextRef}>
               <h3>
                 대기열 <span>{existingQueue.length}곡</span>
               </h3>
