@@ -420,9 +420,6 @@
 .up-row .icon {
   color: var(--cover-ink-2);
 }
-.up-row.now {
-  background: color-mix(in srgb, var(--cover-ink) 12%, transparent);
-}
 .up-row.now .up-main b {
   font-weight: 700;
 }
@@ -430,13 +427,42 @@
   font-size: var(--text-xs);
   color: var(--cover-ink-2);
 }
+.up-row {
+  position: relative;
+  overflow: hidden;
+}
+/* Row content slides left over the delete button (swipe, DESIGN.md 8.2). */
+.up-slide {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  background: var(--cover);
+  transition: transform var(--dur-state) var(--ease);
+}
+.up-row.swiped .up-slide {
+  transform: translateX(-88px);
+}
+.up-row.now .up-slide {
+  background: color-mix(in srgb, var(--cover-ink) 12%, var(--cover));
+}
 .up-delete {
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0 var(--space-3);
-  color: var(--danger);
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 88px;
+  background: var(--danger);
+  color: var(--surface);
   font-size: var(--text-sm);
   font-weight: 600;
+}
+@media (prefers-reduced-motion: reduce) {
+  .up-slide {
+    transition: none;
+  }
 }
 .full-player .reorder-row.is-dragging {
   background: var(--cover);

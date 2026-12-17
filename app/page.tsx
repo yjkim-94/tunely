@@ -2797,7 +2797,10 @@ export default function Home() {
     y: number;
     lx: number;
     ly: number;
+    base: number; // 0 closed, -SWIPE_W open
+    slide?: HTMLElement | null; // the row content that follows the finger
   } | null>(null);
+  const SWIPE_W = 88;
   // iOS cancels the touch (touchcancel) once it claims the move for itself: a native,
   // non-passive touchmove takes clearly horizontal moves away from it.
   const upNextRef = useRef<HTMLDivElement>(null);
@@ -2810,9 +2813,16 @@ export default function Home() {
       if (!p || !t || e.touches.length !== 1) return;
       p.lx = t.clientX;
       p.ly = t.clientY;
-      const dx = Math.abs(t.clientX - p.x);
-      if (dx > 8 && dx > Math.abs(t.clientY - p.y) && e.cancelable)
-        e.preventDefault();
+      const dx = t.clientX - p.x;
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(t.clientY - p.y)) {
+        if (e.cancelable) e.preventDefault();
+        if (p.slide) {
+          // Follow the finger, a little past the button width at most.
+          const x = Math.min(0, Math.max(-SWIPE_W - 24, p.base + dx));
+          p.slide.style.transition = "none";
+          p.slide.style.transform = `translateX(${x}px)`;
+        }
+      }
     };
     el.addEventListener("touchmove", move, { passive: false });
     return () => el.removeEventListener("touchmove", move);
@@ -2824,11 +2834,17 @@ export default function Home() {
     if (!p || p.id !== id) return;
     const dx = x - p.x;
     const dy = y - p.y;
-    if (Math.abs(dx) > 20 || src === "cancel")
+    if (p.slide) {
+      // Let the CSS transition carry it from here to open or closed.
+      p.slide.style.transition = "";
+      p.slide.style.transform = "";
+    }
+    if (src === "cancel")
       plog("queue-swipe", { src, dx: Math.round(dx), dy: Math.round(dy) });
-    if (Math.abs(dx) > 40 && Math.abs(dx) > 2 * Math.abs(dy)) {
+    if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
       swipeHandled.current = true;
-      setSwipedId(dx < 0 && id !== current?.id ? id : undefined);
+      const open = id !== current?.id && p.base + dx < -SWIPE_W / 2;
+      setSwipedId(open ? id : undefined);
     }
   };
   // Touch events on phones (iOS can cancel pointer events mid-gesture), pointer events for a mouse.
@@ -2843,6 +2859,11 @@ export default function Home() {
         y: t.clientY,
         lx: t.clientX,
         ly: t.clientY,
+        base: swipedId === id ? -SWIPE_W : 0,
+        slide:
+          id === current?.id
+            ? null
+            : (e.currentTarget as HTMLElement).closest<HTMLElement>(".up-slide"),
       };
     },
     onTouchEnd(e: React.TouchEvent) {
@@ -2863,6 +2884,7 @@ export default function Home() {
         y: e.clientY,
         lx: e.clientX,
         ly: e.clientY,
+        base: swipedId === id ? -SWIPE_W : 0,
       };
     },
     onPointerUp(e: React.PointerEvent) {
@@ -5029,6 +5051,20 @@ export default function Home() {
                     )}
                     key={t.id}
                   >
+                    {!queueSelection && !now && (
+                      <button
+                        className="up-delete"
+                        tabIndex={open ? 0 : -1}
+                        aria-hidden={!open}
+                        onClick={() => {
+                          setSwipedId(undefined);
+                          queueRemove([t.id]);
+                        }}
+                      >
+                        삭제
+                      </button>
+                    )}
+                    <div className="up-slide">
                     <button
                       className="up-main"
                       {...queueRowGestures(t.id)}
@@ -5055,25 +5091,15 @@ export default function Home() {
                       <b>{t.title}</b>
                       <small>{t.artist}</small>
                     </button>
-                    {!queueSelection &&
-                      (open ? (
-                        <button
-                          className="up-delete"
-                          onClick={() => {
-                            setSwipedId(undefined);
-                            queueRemove([t.id]);
-                          }}
-                        >
-                          삭제
-                        </button>
-                      ) : (
-                        <button
-                          {...queueReorderHook.gripProps(t.id)}
-                          aria-label={`${t.title} 순서 바꾸기`}
-                        >
-                          <GripVertical size={20} />
-                        </button>
-                      ))}
+                    {!queueSelection && (
+                      <button
+                        {...queueReorderHook.gripProps(t.id)}
+                        aria-label={`${t.title} 순서 바꾸기`}
+                      >
+                        <GripVertical size={20} />
+                      </button>
+                    )}
+                    </div>
                   </div>
                 );
               })}
