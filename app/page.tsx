@@ -544,7 +544,7 @@ export default function Home() {
   const audio = useRef<HTMLAudioElement | null>(null),
     elA = useRef<HTMLAudioElement | null>(null),
     elB = useRef<HTMLAudioElement | null>(null),
-    spareFor = useRef<{ id: string; url: string } | undefined>(undefined),
+    spareFor = useRef<{ id: string; url: string; retried?: boolean } | undefined>(undefined),
     blobUrl = useRef<string | undefined>(undefined),
     abort = useRef<AbortController | undefined>(undefined),
     searchAbort = useRef<AbortController | undefined>(undefined),
@@ -1076,7 +1076,6 @@ export default function Home() {
     el.muted = true;
     const p = el.play();
     el.pause();
-    el.muted = false;
     p?.catch(() => {});
   };
   /** Put the prefetched next song on the spare element and let it load (paused). */
@@ -1086,6 +1085,8 @@ export default function Home() {
     dropSpare();
     const url = URL.createObjectURL(blob);
     spareFor.current = { id, url };
+    // Exclude the standby element from WebKit's Now Playing candidates.
+    el.muted = true;
     el.preload = "auto";
     el.src = url;
     el.load();
@@ -1398,6 +1399,16 @@ export default function Home() {
   const handOff = (a: HTMLAudioElement, t: Meta, blob: Blob) => {
     prefetched.current = undefined;
     const sp = spareEl();
+    if (sp && spareFor.current?.id === t.id && sp.error) {
+      plog("spare-failed", { id: t.id, code: sp.error.code });
+      dropSpare();
+      // A fresh source can stall while iOS is locked.
+      if (document.hidden) {
+        if (!a.paused) a.pause();
+        setNotice("다음 곡을 준비하지 못했습니다. 다음 곡 버튼을 눌러 주세요.");
+        return;
+      }
+    }
     if (sp && spareFor.current?.id === t.id) {
       // Already loaded on the spare element: switch elements and only call play().
       const url = spareFor.current.url;
@@ -1408,7 +1419,8 @@ export default function Home() {
         spare: 1,
         rs: sp.readyState,
       });
-      a.pause();
+      if (!a.paused) a.pause();
+      a.muted = true;
       const old = blobUrl.current;
       blobUrl.current = url;
       audio.current = sp;
@@ -1417,11 +1429,12 @@ export default function Home() {
       seekRef.current = null;
       srcFor.current = t.id;
       advanced.current = false;
+      sp.muted = false;
       sp.volume = 1;
       sp.playbackRate = savedRef.current.speed;
       const r = trackRange(t);
       const applyMeta = () => {
-        if (audio.current !== sp || srcFor.current !== t.id) return;
+        if (audio.current !== sp || blobUrl.current !== url) return;
         loadedId.current = t.id;
         setDuration(Number.isFinite(sp.duration) ? sp.duration : 0);
         if (r.trimmed && sp.currentTime < r.start - 0.05)
@@ -1434,6 +1447,7 @@ export default function Home() {
       void sp.play().catch((e: unknown) => {
         const err = e as { name?: string; message?: string };
         if (err?.name === "AbortError") return;
+        if (audio.current !== sp || blobUrl.current !== url) return;
         stopStall();
         plog("play-rejected", {
           id: t.id,
@@ -1454,7 +1468,8 @@ export default function Home() {
       return;
     }
     const old = blobUrl.current;
-    blobUrl.current = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(blob);
+    blobUrl.current = url;
     handoff.current = { id: t.id, blob };
     playOnLoad.current = false;
     seekRef.current = null;
@@ -1467,7 +1482,11 @@ export default function Home() {
       a.addEventListener(
         "loadedmetadata",
         () => {
-          if (srcFor.current === t.id && a.currentTime < r.start - 0.05)
+          if (
+            audio.current === a &&
+            blobUrl.current === url &&
+            a.currentTime < r.start - 0.05
+          )
             a.currentTime = r.start;
         },
         { once: true },
@@ -1476,6 +1495,7 @@ export default function Home() {
     void a.play().catch((e: unknown) => {
       const err = e as { name?: string; message?: string };
       if (err?.name === "AbortError") return;
+      if (audio.current !== a || blobUrl.current !== url) return;
       stopStall();
       plog("play-rejected", {
         id: t.id,
@@ -3092,7 +3112,7 @@ export default function Home() {
         armPrefetch();
       }
       plog("playing", {
-        id: current?.id,
+        id: srcFor.current,
         at: Math.round((audio.current?.currentTime || 0) * 10) / 10,
       });
     },
@@ -3258,6 +3278,20 @@ export default function Home() {
       (e: React.SyntheticEvent<HTMLAudioElement>) => {
         const el = e.currentTarget;
         if (el === audio.current) return (h as () => void)();
+        if (k === "onError" && el.error) {
+          const spare = spareFor.current;
+          if (!spare || el.src !== spare.url) return;
+          plog("spare-error", {
+            id: spare.id,
+            code: el.error.code,
+            retried: !!spare.retried,
+          });
+          if (!spare.retried) {
+            spare.retried = true;
+            el.load();
+          }
+          return;
+        }
         // The spare element must never be heard: stop it if anything (e.g. iOS resuming
         // after an interruption) starts it, and log it.
         if ((k === "onPlay" || k === "onPlaying") && !el.paused) {
