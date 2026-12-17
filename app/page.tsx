@@ -365,6 +365,14 @@ const sameMeta = (a: Meta, b: Meta) =>
     a.art?.type === b.art?.type &&
     a.thumbnail === b.thumbnail);
 /** Songs up to this size are prefetched into memory (iOS reads Blob files slowly in the background). */
+/**
+ * Lock-screen play/pause state, set straight from the active element's events: at a handoff
+ * the old element's pause and the new one's play can land in one React render, so `playing`
+ * never changes and iOS kept showing the paused state of the old element.
+ */
+function setNowPlaying(state: MediaSessionPlaybackState) {
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = state;
+}
 const MEM_MAX = 40 * 1024 * 1024;
 /** Copy a stored Blob into memory; undefined when too big or the copy failed (use the original then). */
 async function toMemory(blob: Blob): Promise<Blob | undefined> {
@@ -1057,6 +1065,20 @@ export default function Home() {
     }
     if (sp) URL.revokeObjectURL(sp.url);
   };
+  // iOS lets an element start without a tap only after it was played from a tap once
+  // (handoff at 11:52 was refused with NotAllowedError): start and stop the spare, muted,
+  // inside user taps until it has been unlocked.
+  const unlocked = useRef(new WeakSet<HTMLAudioElement>());
+  const unlockSpare = () => {
+    const el = spareEl();
+    if (!el || unlocked.current.has(el)) return;
+    unlocked.current.add(el);
+    el.muted = true;
+    const p = el.play();
+    el.pause();
+    el.muted = false;
+    p?.catch(() => {});
+  };
   /** Put the prefetched next song on the spare element and let it load (paused). */
   const armSpare = (id: string, blob: Blob) => {
     const el = spareEl();
@@ -1249,6 +1271,8 @@ export default function Home() {
   const playOnLoad = useRef(false);
   /** Play `t` now. With `ids` the list becomes the queue (shuffled after `t` when shuffle is on). */
   const startTrack = (t: Meta, ids?: string[]) => {
+    unlockSpare();
+    if (audio.current) unlocked.current.add(audio.current);
     playOnLoad.current = true;
     if (ids) {
       const { queue: q, base } = startQueue(ids, t.id, shuffleRef.current);
@@ -1603,8 +1627,7 @@ export default function Home() {
     };
   }, [current, next]);
   useEffect(() => {
-    if ("mediaSession" in navigator)
-      navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+    setNowPlaying(playing ? "playing" : "paused");
   }, [playing]);
   async function login(e: React.FormEvent) {
     e.preventDefault();
@@ -2906,6 +2929,10 @@ export default function Home() {
     }
   };
   const togglePlay = () => {
+    if (!playing) {
+      unlockSpare();
+      if (audio.current) unlocked.current.add(audio.current);
+    }
     if (playing) {
       playOnLoad.current = false;
       stopStall();
@@ -3059,6 +3086,7 @@ export default function Home() {
     onPlay: () => setPlaying(true),
     onPlaying: () => {
       stopStall();
+      setNowPlaying("playing");
       if (!pfArmed.current) {
         pfArmed.current = true;
         armPrefetch();
@@ -3089,6 +3117,7 @@ export default function Home() {
     onPause: () => {
       const a = audio.current;
       stopStall();
+      setNowPlaying("paused");
       if (a)
         plog("pause", {
           id: current?.id,
@@ -3227,7 +3256,18 @@ export default function Home() {
     Object.entries(audioHandlers).map(([k, h]) => [
       k,
       (e: React.SyntheticEvent<HTMLAudioElement>) => {
-        if (e.currentTarget === audio.current) (h as () => void)();
+        const el = e.currentTarget;
+        if (el === audio.current) return (h as () => void)();
+        // The spare element must never be heard: stop it if anything (e.g. iOS resuming
+        // after an interruption) starts it, and log it.
+        if ((k === "onPlay" || k === "onPlaying") && !el.paused) {
+          plog("inactive-play", {
+            ev: k,
+            spare: spareFor.current?.id,
+            at: Math.round(el.currentTime * 10) / 10,
+          });
+          el.pause();
+        }
       },
     ]),
   ) as Record<
