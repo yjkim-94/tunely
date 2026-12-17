@@ -556,6 +556,8 @@ export default function Home() {
     // Playback position for saving. Not state: a time update must not re-render Home;
     // <SeekBar> and <TrimSheet> read the audio element themselves.
     posRef = useRef(0);
+  // Position listeners must reattach when the active element changes.
+  const [positionAudio, setPositionAudio] = useState(elA);
   /** Remember the position of the current song (saved to "player-pos" by persistPos). */
   const notePos = (p: number) => {
     posRef.current = p;
@@ -1424,10 +1426,12 @@ export default function Home() {
       const old = blobUrl.current;
       blobUrl.current = url;
       audio.current = sp;
+      setPositionAudio(sp === elA.current ? elA : elB);
       handoff.current = { id: t.id, blob };
       playOnLoad.current = false;
       seekRef.current = null;
       srcFor.current = t.id;
+      lastGood.current = 0;
       advanced.current = false;
       sp.muted = false;
       sp.volume = 1;
@@ -2806,6 +2810,24 @@ export default function Home() {
   // Stop at the end point, keep out of the skipped parts and fade where the platform allows.
   const enforceRef = useRef({ enforce, start: rng.start, end: rng.end });
   enforceRef.current = { enforce, start: rng.start, end: rng.end };
+  const syncPosition = useCallback(() => {
+    if (!("mediaSession" in navigator)) return;
+    const a = audio.current;
+    if (!a || srcFor.current !== current?.id || a.readyState < 1 || a.error)
+      return;
+    const { enforce: on, start, end } = enforceRef.current;
+    const d = on ? end - start : a.duration;
+    if (!Number.isFinite(d) || d <= 0) return;
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: d,
+        position: Math.min(Math.max(0, a.currentTime - (on ? start : 0)), d),
+        playbackRate: a.playbackRate,
+      });
+    } catch {}
+  }, [current?.id]);
+  // A preloaded element may already have fired loadedmetadata and timeupdate.
+  useEffect(syncPosition, [syncPosition, duration, viewStart, viewEnd]);
   const nextRef = useRef(next);
   nextRef.current = next;
   const advanced = useRef(false);
@@ -3107,6 +3129,7 @@ export default function Home() {
     onPlaying: () => {
       stopStall();
       setNowPlaying("playing");
+      syncPosition();
       if (!pfArmed.current) {
         pfArmed.current = true;
         armPrefetch();
@@ -3213,28 +3236,13 @@ export default function Home() {
       // Right after a handoff, until `current` catches up: not this song's range/position.
       if (srcFor.current !== current?.id) return;
       if (!checkRange()) armEndTimer(a);
+      // A range end can switch the source synchronously inside checkRange.
+      if (a !== audio.current || srcFor.current !== current?.id) return;
       countPlay(a);
       lastGood.current = a.currentTime;
       notePos(a.currentTime);
       if (Date.now() - lastSave.current > 15000) persistPos();
-      if (
-        "mediaSession" in navigator &&
-        Number.isFinite(a.duration) &&
-        a.duration > 0
-      ) {
-        try {
-          const { enforce: on, start, end } = enforceRef.current;
-          const d = on ? end - start : a.duration;
-          navigator.mediaSession.setPositionState({
-            duration: d,
-            position: Math.min(
-              Math.max(0, a.currentTime - (on ? start : 0)),
-              d,
-            ),
-            playbackRate: a.playbackRate,
-          });
-        } catch {}
-      }
+      syncPosition();
     },
     onEnded: () => {
       const a = audio.current;
@@ -4519,7 +4527,7 @@ export default function Home() {
               onRepeat={cycleRepeat}
             />
             <SeekBar
-              audio={audio}
+              audio={positionAudio}
               start={viewStart}
               length={viewDur}
               label="재생 위치"
@@ -4616,7 +4624,7 @@ export default function Home() {
                 </p>
               )}
               <SeekBar
-                audio={audio}
+                audio={positionAudio}
                 start={viewStart}
                 length={viewDur}
                 label="전체 플레이어 재생 위치"
@@ -5426,7 +5434,7 @@ export default function Home() {
             trimFor.id === current?.id && duration ? duration : trimFor.duration
           }
           isCurrent={trimFor.id === current?.id}
-          audio={audio}
+          audio={positionAudio}
           idle={idlePos}
           canFade={canFade}
           onPlayFrom={(sec) => {
