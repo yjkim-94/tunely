@@ -2776,11 +2776,52 @@ export default function Home() {
     const byId = new Map(tracks.map((t) => [t.id, t]));
     return upcoming.map((id) => byId.get(id)).filter((t): t is Meta => !!t);
   }, [upcoming, tracks]);
-  const chosenQueue = upcoming.filter((id) => queueSelection?.includes(id));
-  useEffect(() => { setQueueSelection(null); }, [expanded, current?.id]);
-  const queueReorderHook = useReorder("queue", upcoming, (ids) => {
-    const ex = existingQueue;
-    queueReorder([...ex.slice(0, ex.indexOf(current?.id || "") + 1), ...ids]);
+  // The queue list stays fixed (every repeat mode); only the playing song is highlighted.
+  const queueTracks = useMemo(() => {
+    const byId = new Map(tracks.map((t) => [t.id, t]));
+    return existingQueue
+      .map((id) => byId.get(id))
+      .filter((t): t is Meta => !!t);
+  }, [existingQueue, tracks]);
+  const chosenQueue = existingQueue.filter(
+    (id) => id !== current?.id && queueSelection?.includes(id),
+  );
+  useEffect(() => { setQueueSelection(null); }, [expanded]);
+  const queueReorderHook = useReorder("queue", existingQueue, queueReorder);
+  // Swipe a queue row left to show its delete button (one row at a time).
+  const [swipedId, setSwipedId] = useState<string>();
+  useEffect(() => setSwipedId(undefined), [expanded, queueSelection]);
+  const queueSwipe = useRef<{ id: string; x: number; y: number } | null>(null);
+  const swipeHandled = useRef(false);
+  const queueRowGestures = (id: string) => ({
+    onPointerDown(e: React.PointerEvent) {
+      if (!e.isPrimary || e.button !== 0 || queueSelection) return;
+      swipeHandled.current = false;
+      queueSwipe.current = { id, x: e.clientX, y: e.clientY };
+    },
+    onPointerUp(e: React.PointerEvent) {
+      const p = queueSwipe.current;
+      queueSwipe.current = null;
+      if (!p || p.id !== id || !e.isPrimary) return;
+      const dx = e.clientX - p.x;
+      if (Math.abs(dx) > 40 && Math.abs(dx) > 2 * Math.abs(e.clientY - p.y)) {
+        swipeHandled.current = true;
+        setSwipedId(dx < 0 && id !== current?.id ? id : undefined);
+      }
+    },
+    onPointerCancel() {
+      queueSwipe.current = null;
+    },
+    onClickCapture(e: React.MouseEvent) {
+      if (swipeHandled.current) {
+        swipeHandled.current = false;
+        e.stopPropagation();
+      } else if (swipedId) {
+        // A tap while a delete button is showing only closes it.
+        setSwipedId(undefined);
+        e.stopPropagation();
+      }
+    },
   });
   const pending = jobs.filter((j) =>
     ["queued", "processing", "ready"].includes(j.status),
@@ -4897,9 +4938,9 @@ export default function Home() {
             {upcomingTracks[0] && <p className="next-title">다음 곡 · {upcomingTracks[0].title}</p>}
             <div className="up-next">
               <h3>
-                다음 재생 <span>{upcoming.length}곡</span>
+                대기열 <span>{existingQueue.length}곡</span>
               </h3>
-              {upcoming.length > 0 && (
+              {existingQueue.length > 1 && (
                 <div className="up-tools">
                   {queueSelection ? <>
                     <button onClick={() => setQueueSelection(null)}>취소</button>
@@ -4921,40 +4962,66 @@ export default function Home() {
                   </>}
                 </div>
               )}
-              <p className="up-now">
-                <small>지금 재생 중</small>
-                <b>{current.title}</b>
-              </p>
-              {upcomingTracks.map((t) => (
-                <div {...queueReorderHook.rowProps(t.id, "up-row")} key={t.id}>
-                  <button className="up-main"
-                    aria-pressed={queueSelection ? chosenQueue.includes(t.id) : undefined}
-                    onClick={() => {
-                      if (!queueSelection) return startTrack(t);
-                      setQueueSelection(chosenQueue.includes(t.id)
-                        ? chosenQueue.filter((id) => id !== t.id) : [...chosenQueue, t.id]);
-                    }}>
-                    <b>{t.title}</b>
-                    <small>{t.artist}</small>
-                  </button>
-                  {!queueSelection && <>
-                  <button
-                    className="icon subtle"
-                    aria-label={`${t.title} 대기열에서 빼기`}
-                    onClick={() => queueRemove([t.id])}
+              {queueTracks.map((t) => {
+                const now = t.id === current.id;
+                const open = swipedId === t.id;
+                return (
+                  <div
+                    {...queueReorderHook.rowProps(
+                      t.id,
+                      "up-row" + (now ? " now" : "") + (open ? " swiped" : ""),
+                    )}
+                    key={t.id}
                   >
-                    <X size={18} />
-                  </button>
-                  <button
-                    {...queueReorderHook.gripProps(t.id)}
-                    aria-label={`${t.title} 순서 바꾸기`}
-                  >
-                    <GripVertical size={20} />
-                  </button>
-                  </>}
-                </div>
-              ))}
-              {!upcoming.length && (
+                    <button
+                      className="up-main"
+                      {...queueRowGestures(t.id)}
+                      aria-current={now ? "true" : undefined}
+                      aria-pressed={
+                        queueSelection && !now
+                          ? chosenQueue.includes(t.id)
+                          : undefined
+                      }
+                      disabled={!!queueSelection && now}
+                      onClick={() => {
+                        if (!queueSelection) {
+                          if (!now) startTrack(t);
+                          return;
+                        }
+                        setQueueSelection(
+                          chosenQueue.includes(t.id)
+                            ? chosenQueue.filter((id) => id !== t.id)
+                            : [...chosenQueue, t.id],
+                        );
+                      }}
+                    >
+                      {now && <small className="up-badge">지금 재생 중</small>}
+                      <b>{t.title}</b>
+                      <small>{t.artist}</small>
+                    </button>
+                    {!queueSelection &&
+                      (open ? (
+                        <button
+                          className="up-delete"
+                          onClick={() => {
+                            setSwipedId(undefined);
+                            queueRemove([t.id]);
+                          }}
+                        >
+                          삭제
+                        </button>
+                      ) : (
+                        <button
+                          {...queueReorderHook.gripProps(t.id)}
+                          aria-label={`${t.title} 순서 바꾸기`}
+                        >
+                          <GripVertical size={20} />
+                        </button>
+                      ))}
+                  </div>
+                );
+              })}
+              {!upcoming.length && repeat === "off" && (
                 <p className="up-empty">뒤에 이어질 곡이 없어요.</p>
               )}
             </div>

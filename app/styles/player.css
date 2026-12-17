@@ -412,27 +412,6 @@
   margin-left: var(--space-1);
   font-variant-numeric: tabular-nums;
 }
-.up-now {
-  display: flex;
-  flex-direction: column;
-  min-height: 48px;
-  justify-content: center;
-  padding: var(--space-1) 0;
-  border-bottom: 1px solid color-mix(in srgb, var(--cover-ink) 28%, transparent);
-  min-width: 0;
-}
-.up-now small {
-  font-size: var(--text-xs);
-  color: var(--cover-ink-2);
-}
-.up-now b {
-  font-size: var(--text-md);
-  font-weight: 600;
-  color: var(--cover-ink);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 .up-row {
   display: flex;
   align-items: center;
@@ -440,6 +419,24 @@
 }
 .up-row .icon {
   color: var(--cover-ink-2);
+}
+.up-row.now {
+  background: color-mix(in srgb, var(--cover-ink) 12%, transparent);
+}
+.up-row.now .up-main b {
+  font-weight: 700;
+}
+.up-badge {
+  font-size: var(--text-xs);
+  color: var(--cover-ink-2);
+}
+.up-delete {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 var(--space-3);
+  color: var(--danger);
+  font-size: var(--text-sm);
+  font-weight: 600;
 }
 .full-player .reorder-row.is-dragging {
   background: var(--cover);
@@ -582,7 +579,8 @@
   bottom: 0;
   width: 44px;
   margin-left: -22px;
-  background: linear-gradient(var(--ink), var(--ink)) center / 2px 100% no-repeat;
+  background: linear-gradient(var(--ink), var(--ink)) center / 2px 100%
+    no-repeat;
   touch-action: none;
   cursor: ew-resize;
   z-index: 1;
@@ -787,7 +785,8 @@
 .trim-handle > span {
   padding-inline: var(--space-1);
 }
-.trim-time, .trim-handle > span {
+.trim-time,
+.trim-handle > span {
   pointer-events: none;
 }
 .seek-bar input[type="range"] {
