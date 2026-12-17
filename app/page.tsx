@@ -1057,6 +1057,20 @@ export default function Home() {
     }
     if (sp) URL.revokeObjectURL(sp.url);
   };
+  // iOS lets an element start without a tap only after it was played from a tap once
+  // (handoff at 11:52 was refused with NotAllowedError): start and stop the spare, muted,
+  // inside user taps until it has been unlocked.
+  const unlocked = useRef(new WeakSet<HTMLAudioElement>());
+  const unlockSpare = () => {
+    const el = spareEl();
+    if (!el || unlocked.current.has(el)) return;
+    unlocked.current.add(el);
+    el.muted = true;
+    const p = el.play();
+    el.pause();
+    el.muted = false;
+    p?.catch(() => {});
+  };
   /** Put the prefetched next song on the spare element and let it load (paused). */
   const armSpare = (id: string, blob: Blob) => {
     const el = spareEl();
@@ -1249,6 +1263,8 @@ export default function Home() {
   const playOnLoad = useRef(false);
   /** Play `t` now. With `ids` the list becomes the queue (shuffled after `t` when shuffle is on). */
   const startTrack = (t: Meta, ids?: string[]) => {
+    unlockSpare();
+    if (audio.current) unlocked.current.add(audio.current);
     playOnLoad.current = true;
     if (ids) {
       const { queue: q, base } = startQueue(ids, t.id, shuffleRef.current);
@@ -2906,6 +2922,10 @@ export default function Home() {
     }
   };
   const togglePlay = () => {
+    if (!playing) {
+      unlockSpare();
+      if (audio.current) unlocked.current.add(audio.current);
+    }
     if (playing) {
       playOnLoad.current = false;
       stopStall();
@@ -3227,7 +3247,18 @@ export default function Home() {
     Object.entries(audioHandlers).map(([k, h]) => [
       k,
       (e: React.SyntheticEvent<HTMLAudioElement>) => {
-        if (e.currentTarget === audio.current) (h as () => void)();
+        const el = e.currentTarget;
+        if (el === audio.current) return (h as () => void)();
+        // The spare element must never be heard: stop it if anything (e.g. iOS resuming
+        // after an interruption) starts it, and log it.
+        if ((k === "onPlay" || k === "onPlaying") && !el.paused) {
+          plog("inactive-play", {
+            ev: k,
+            spare: spareFor.current?.id,
+            at: Math.round(el.currentTime * 10) / 10,
+          });
+          el.pause();
+        }
       },
     ]),
   ) as Record<
