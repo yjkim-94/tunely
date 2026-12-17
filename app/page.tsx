@@ -2793,24 +2793,41 @@ export default function Home() {
   useEffect(() => setSwipedId(undefined), [expanded, queueSelection]);
   const queueSwipe = useRef<{ id: string; x: number; y: number } | null>(null);
   const swipeHandled = useRef(false);
+  const queueSwipeEnd = (id: string, x: number, y: number, src: string) => {
+    const p = queueSwipe.current;
+    queueSwipe.current = null;
+    if (!p || p.id !== id) return;
+    const dx = x - p.x;
+    const dy = y - p.y;
+    if (Math.abs(dx) > 20) plog("queue-swipe", { src, dx: Math.round(dx), dy: Math.round(dy) });
+    if (Math.abs(dx) > 40 && Math.abs(dx) > 2 * Math.abs(dy)) {
+      swipeHandled.current = true;
+      setSwipedId(dx < 0 && id !== current?.id ? id : undefined);
+    }
+  };
+  // Touch events on phones (iOS can cancel pointer events mid-gesture), pointer events for a mouse.
   const queueRowGestures = (id: string) => ({
+    onTouchStart(e: React.TouchEvent) {
+      if (queueSelection || e.touches.length !== 1) return;
+      swipeHandled.current = false;
+      const t = e.touches[0];
+      queueSwipe.current = { id, x: t.clientX, y: t.clientY };
+    },
+    onTouchEnd(e: React.TouchEvent) {
+      const t = e.changedTouches[0];
+      if (t) queueSwipeEnd(id, t.clientX, t.clientY, "touch");
+    },
+    onTouchCancel() {
+      if (queueSwipe.current) plog("queue-swipe", { src: "touch", cancel: 1 });
+      queueSwipe.current = null;
+    },
     onPointerDown(e: React.PointerEvent) {
-      if (!e.isPrimary || e.button !== 0 || queueSelection) return;
+      if (e.pointerType !== "mouse" || e.button !== 0 || queueSelection) return;
       swipeHandled.current = false;
       queueSwipe.current = { id, x: e.clientX, y: e.clientY };
     },
     onPointerUp(e: React.PointerEvent) {
-      const p = queueSwipe.current;
-      queueSwipe.current = null;
-      if (!p || p.id !== id || !e.isPrimary) return;
-      const dx = e.clientX - p.x;
-      if (Math.abs(dx) > 40 && Math.abs(dx) > 2 * Math.abs(e.clientY - p.y)) {
-        swipeHandled.current = true;
-        setSwipedId(dx < 0 && id !== current?.id ? id : undefined);
-      }
-    },
-    onPointerCancel() {
-      queueSwipe.current = null;
+      if (e.pointerType === "mouse") queueSwipeEnd(id, e.clientX, e.clientY, "mouse");
     },
     onClickCapture(e: React.MouseEvent) {
       if (swipeHandled.current) {
