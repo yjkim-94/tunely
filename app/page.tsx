@@ -365,6 +365,14 @@ const sameMeta = (a: Meta, b: Meta) =>
     a.art?.type === b.art?.type &&
     a.thumbnail === b.thumbnail);
 /** Songs up to this size are prefetched into memory (iOS reads Blob files slowly in the background). */
+/**
+ * Lock-screen play/pause state, set straight from the active element's events: at a handoff
+ * the old element's pause and the new one's play can land in one React render, so `playing`
+ * never changes and iOS kept showing the paused state of the old element.
+ */
+function setNowPlaying(state: MediaSessionPlaybackState) {
+  if ("mediaSession" in navigator) navigator.mediaSession.playbackState = state;
+}
 const MEM_MAX = 40 * 1024 * 1024;
 /** Copy a stored Blob into memory; undefined when too big or the copy failed (use the original then). */
 async function toMemory(blob: Blob): Promise<Blob | undefined> {
@@ -1619,8 +1627,7 @@ export default function Home() {
     };
   }, [current, next]);
   useEffect(() => {
-    if ("mediaSession" in navigator)
-      navigator.mediaSession.playbackState = playing ? "playing" : "paused";
+    setNowPlaying(playing ? "playing" : "paused");
   }, [playing]);
   async function login(e: React.FormEvent) {
     e.preventDefault();
@@ -3079,6 +3086,7 @@ export default function Home() {
     onPlay: () => setPlaying(true),
     onPlaying: () => {
       stopStall();
+      setNowPlaying("playing");
       if (!pfArmed.current) {
         pfArmed.current = true;
         armPrefetch();
@@ -3109,6 +3117,7 @@ export default function Home() {
     onPause: () => {
       const a = audio.current;
       stopStall();
+      setNowPlaying("paused");
       if (a)
         plog("pause", {
           id: current?.id,
