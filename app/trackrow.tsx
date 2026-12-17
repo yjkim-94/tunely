@@ -4,7 +4,7 @@
  * number, playing/selection state or (in reorder mode) drag props change, so a refresh or
  * a play/pause does not rebuild hundreds of rows. Callbacks must be stable and take ids.
  */
-import { memo, type CSSProperties } from "react";
+import { memo, useEffect, useRef, type CSSProperties } from "react";
 import type { Meta } from "./db";
 import { Cover } from "./cover";
 import { GripVertical, MoreHorizontal } from "./icons";
@@ -30,6 +30,7 @@ export type TrackRowProps = {
   onPlay: (id: string) => void;
   onToggle: (id: string) => void;
   onEdit: (id: string) => void;
+  onSwipe: (id: string, right: boolean) => void;
   /** Reorder mode only (changes every render while it is on, so such rows always render). */
   reorder?: { row: Attrs; grip: GripAttrs };
 };
@@ -61,6 +62,65 @@ function Equalizer() {
   );
 }
 
+function useTrackGestures(
+  id: string,
+  selecting: boolean,
+  onEdit: TrackRowProps["onEdit"],
+  onSwipe: TrackRowProps["onSwipe"],
+) {
+  const start = useRef<{ x: number; y: number } | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const suppressClick = useRef(false);
+  useEffect(() => () => clearTimeout(timer.current), [id, selecting]);
+  return {
+    onPointerDown(e: React.PointerEvent<HTMLButtonElement>) {
+      if (!e.isPrimary || e.button !== 0) return;
+      suppressClick.current = false;
+      if (selecting) return;
+      start.current = { x: e.clientX, y: e.clientY };
+      timer.current = window.setTimeout(() => {
+        start.current = null;
+        suppressClick.current = true;
+        onEdit(id);
+      }, 500);
+    },
+    onPointerMove(e: React.PointerEvent) {
+      const p = start.current;
+      if (!p || !e.isPrimary) return;
+      if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) {
+        clearTimeout(timer.current);
+        suppressClick.current = true;
+      }
+    },
+    onPointerUp(e: React.PointerEvent) {
+      if (!e.isPrimary) return;
+      clearTimeout(timer.current);
+      const p = start.current;
+      start.current = null;
+      if (!p) return;
+      const dx = e.clientX - p.x;
+      if (Math.abs(dx) > 60 && Math.abs(dx) > 2 * Math.abs(e.clientY - p.y)) {
+        suppressClick.current = true;
+        onSwipe(id, dx > 0);
+      }
+    },
+    onPointerCancel() {
+      clearTimeout(timer.current);
+      start.current = null;
+    },
+    onPointerLeave() {
+      clearTimeout(timer.current);
+      start.current = null;
+    },
+    onClickCapture(e: React.MouseEvent) {
+      if (e.detail && suppressClick.current) e.stopPropagation();
+    },
+    onContextMenu(e: React.MouseEvent) {
+      if (!selecting) e.preventDefault();
+    },
+  };
+}
+
 function Row({
   t,
   no,
@@ -71,6 +131,7 @@ function Row({
   onPlay,
   onToggle,
   onEdit,
+  onSwipe,
   reorder,
 }: TrackRowProps) {
   const row = reorder?.row ?? {
@@ -92,6 +153,7 @@ function Row({
       )}
       <button
         className="track-main"
+        {...useTrackGestures(t.id, selecting, onEdit, onSwipe)}
         onClick={() => (selecting ? onToggle(t.id) : onPlay(t.id))}
       >
         <Cover track={t} />
@@ -145,6 +207,7 @@ export const TrackRow = memo(
     a.checked === b.checked &&
     a.onPlay === b.onPlay &&
     a.onToggle === b.onToggle &&
+    a.onSwipe === b.onSwipe &&
     a.onEdit === b.onEdit &&
     sameMeta(a.t, b.t),
 );
@@ -160,11 +223,13 @@ function Card({
   onPlay,
   onToggle,
   onEdit,
+  onSwipe,
 }: TrackCardProps) {
   return (
     <div className={"album-card " + (current ? "is-current" : "")}>
       <button
         className="album-main"
+        {...useTrackGestures(t.id, selecting, onEdit, onSwipe)}
         onClick={() => (selecting ? onToggle(t.id) : onPlay(t.id))}
       >
         <Cover track={t} large />
@@ -207,6 +272,7 @@ export const TrackCard = memo(
     a.checked === b.checked &&
     a.onPlay === b.onPlay &&
     a.onToggle === b.onToggle &&
+    a.onSwipe === b.onSwipe &&
     a.onEdit === b.onEdit &&
     sameMeta(a.t, b.t),
 );

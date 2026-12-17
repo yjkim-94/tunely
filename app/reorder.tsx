@@ -20,6 +20,8 @@ type Start = {
   to: number;
   key: string;
   y: number;
+  finger: number;
+  scroll: number;
   mids: number[];
   h: number;
 };
@@ -39,6 +41,19 @@ export function useReorder(
   const [drag, setDrag] = useState<Drag | null>(null);
   const start = useRef<Start | null>(null);
 
+  const scrollFrame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(scrollFrame.current), []);
+  const place = (s: Start, dy: number) => {
+      const center = s.mids[s.from] + dy;
+      let to = s.from;
+      s.mids.forEach((m, j) => {
+        if (j > s.from && center > m) to = Math.max(to, j);
+        if (j < s.from && center < m) to = Math.min(to, j);
+      });
+      s.to = to;
+      setDrag({ id: s.id, from: s.from, to, dy });
+
+  };
   const focusGrip = (id: string) =>
     requestAnimationFrame(() => {
       for (const el of document.querySelectorAll<HTMLElement>(
@@ -49,6 +64,7 @@ export function useReorder(
     });
 
   const finish = (commit: boolean) => {
+    cancelAnimationFrame(scrollFrame.current);
     const s = start.current;
     start.current = null;
     setDrag(null);
@@ -113,23 +129,38 @@ export function useReorder(
         to: from,
         key,
         y: e.clientY,
+        finger: e.clientY,
+        scroll: 0,
         mids: rects.map((r) => r.top + r.height / 2),
         h: rects[from].height,
       };
       setDrag({ id, from, to: from, dy: 0 });
+      const panel = e.currentTarget.closest<HTMLElement>(".full-player") ?? document.scrollingElement;
+      const state = start.current;
+      if (!panel) return;
+      const initial = panel.scrollTop;
+      const scroll = () => {
+        if (start.current !== state) return;
+        const bounds = panel === document.scrollingElement
+          ? { top: 0, bottom: window.innerHeight }
+          : panel.getBoundingClientRect();
+        const y = state.finger;
+        if (y < bounds.top + 60) panel.scrollTop -= 6;
+        else if (y > bounds.bottom - (scope === "list" ? 180 : 60)) panel.scrollTop += 6;
+        const delta = panel.scrollTop - initial;
+        if (state.scroll !== delta) {
+          state.scroll = delta;
+          place(state, y - state.y + delta);
+        }
+        scrollFrame.current = requestAnimationFrame(scroll);
+      };
+      scrollFrame.current = requestAnimationFrame(scroll);
     },
     onPointerMove: (e: PointerEvent<HTMLButtonElement>) => {
       const s = start.current;
       if (!s) return;
-      const dy = e.clientY - s.y;
-      const center = s.mids[s.from] + dy;
-      let to = s.from;
-      s.mids.forEach((m, j) => {
-        if (j > s.from && center > m) to = Math.max(to, j);
-        if (j < s.from && center < m) to = Math.min(to, j);
-      });
-      s.to = to;
-      setDrag({ id: s.id, from: s.from, to, dy });
+      s.finger = e.clientY;
+      place(s, e.clientY - s.y + s.scroll);
     },
     onPointerUp: () => finish(true),
     onPointerCancel: () => finish(false),

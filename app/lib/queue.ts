@@ -15,8 +15,14 @@ export function startQueue(
   shuffleOn: boolean,
   rand: Rand = Math.random,
 ) {
-  const base = [...new Set(ids)];
-  if (!base.includes(first)) base.unshift(first);
+  const unique = [...new Set(ids)];
+  const index = unique.indexOf(first);
+  // A fresh sequential play starts a full pass, even from the bottom of the library.
+  if (!shuffleOn && index > 0) {
+    const queue = [...unique.slice(index), ...unique.slice(0, index)];
+    return { base: queue, queue };
+  }
+  const base = index < 0 ? [first, ...unique] : unique;
   return {
     base,
     queue: shuffleOn
