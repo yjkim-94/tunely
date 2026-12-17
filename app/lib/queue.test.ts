@@ -25,11 +25,20 @@ test("shuffled keeps the same items and does not mutate", () => {
   assert.deepEqual(src, ["a", "b", "c", "d"]);
 });
 
-test("startQueue without shuffle keeps the order and adds the first song", () => {
+test("a new sequential queue starts at the selected song and visits each song once", () => {
   assert.deepEqual(startQueue(["a", "b", "a"], "b", false), {
-    base: ["a", "b"],
-    queue: ["a", "b"],
+    base: ["b", "a"],
+    queue: ["b", "a"],
   });
+  const ids = ["a", "b", "c", "d"];
+  for (const [i, id] of ids.entries()) {
+    const { queue, base } = startQueue(ids, id, false);
+    assert.deepEqual(queue, [...ids.slice(i), ...ids.slice(0, i)]);
+    assert.deepEqual(base, queue);
+    assert.equal(prefetchNextId(queue, id, "off"), ids[(i + 1) % ids.length]);
+    assert.equal(prefetchNextId(queue, queue.at(-1), "off"), undefined);
+  }
+  assert.deepEqual(startQueue(["a"], "a", false).queue, ["a"]);
   assert.deepEqual(startQueue(["a"], "z", false).base, ["z", "a"]);
 });
 

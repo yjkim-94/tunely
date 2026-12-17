@@ -7,28 +7,25 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { updateMeta, trackAudio, type Meta } from "./db";
 import { Cover } from "./cover";
-import { useAudioPosition } from "./seekbar";
+import { dragTime, preciseTime as fmt, useAudioPosition } from "./seekbar";
 import { Play, X } from "./icons";
 
-const fmt = (s: number) =>
-  `${Math.floor(Math.max(0, s) / 60)}:${String(Math.floor(Math.max(0, s) % 60)).padStart(2, "0")}`;
 const MIN_LENGTH = 5;
 const PHONE_PEAKS_MAX = 10 * 60; // decode on the phone only up to 10 minutes (memory)
 const PEAKS_SAMPLE_RATE = 8000; // peaks need no fidelity; decode small
 const BUCKETS = 300;
 
-async function phonePeaks(t: Meta): Promise<number[] | undefined> {
+async function phonePeaks(t: Meta, buckets = BUCKETS): Promise<number[] | undefined> {
   const blob = await trackAudio(t.id);
   const data = await blob.arrayBuffer();
   const ctx = new OfflineAudioContext(1, 1, PEAKS_SAMPLE_RATE);
   const buf = await ctx.decodeAudioData(data);
   const ch = buf.getChannelData(0);
-  const size = Math.max(1, Math.floor(ch.length / BUCKETS));
   const out: number[] = [];
-  for (let b = 0; b < BUCKETS; b++) {
+  for (let b = 0; b < buckets; b++) {
+    const from = Math.floor(b * ch.length / buckets);
+    const to = Math.floor((b + 1) * ch.length / buckets);
     let sum = 0;
-    const from = b * size,
-      to = Math.min(ch.length, from + size);
     for (let i = from; i < to; i += 8) sum += Math.abs(ch[i]);
     out.push(sum / Math.max(1, (to - from) / 8));
   }
@@ -43,6 +40,9 @@ export function TrimSheet({
   audio,
   idle,
   canFade,
+  playing,
+  pause,
+  preview,
   onPlayFrom,
   onSeek,
   onSave,
@@ -57,6 +57,9 @@ export function TrimSheet({
   /** Position to show while the element has nothing loaded yet. */
   idle?: () => number;
   canFade: boolean;
+  playing: boolean;
+  pause: () => void;
+  preview: React.RefObject<{ start: number; end: number; loop: boolean } | null>;
   onPlayFrom: (seconds: number) => void;
   onSeek: (seconds: number) => void;
   onSave: (range: { start: number; end: number } | undefined) => void;
@@ -69,6 +72,27 @@ export function TrimSheet({
     start: track.trim?.start ?? 0,
     end: Math.min(track.trim?.end ?? dur, dur || Infinity),
   });
+  const [previous, setPrevious] = useState<typeof range>();
+  const [loop, setLoop] = useState(false);
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [detail, setDetail] = useState<number[]>();
+  const requested = useRef(false);
+  const span = zoom === null ? dur : Math.min(20, dur);
+  const offset = zoom ?? 0;
+  useEffect(() => {
+    if (zoom === null || requested.current || dur > PHONE_PEAKS_MAX) return;
+    requested.current = true;
+    void phonePeaks(track, Math.ceil(dur * 20)).then(setDetail).catch(() => {});
+  }, [zoom, dur, track]);
+  useEffect(() => {
+    preview.current = { ...range, loop };
+    return () => { preview.current = null; };
+  }, [range, loop, preview]);
+  const close = () => {
+    const changed = range.start !== (track.trim?.start ?? 0) ||
+      range.end !== Math.min(track.trim?.end ?? dur, dur);
+    if (!changed || window.confirm("저장하지 않은 구간 변경을 버릴까요?")) onClose();
+  };
   const [peaks, setPeaks] = useState<number[] | undefined>(track.peaks);
   const [peaksState, setPeaksState] = useState<"ready" | "busy" | "none">(
     track.peaks ? "ready" : "none",
@@ -116,17 +140,18 @@ export function TrimSheet({
       const soft = css.getPropertyValue("--text-2").trim();
       const w = r.width,
         h = r.height;
-      const list = peaks?.length
+      const list = zoom !== null && detail ? detail : peaks?.length
         ? peaks
         : Array.from({ length: 120 }, () => 22);
-      const bw = w / list.length;
+      const bw = (w * dur) / (span * list.length);
       list.forEach((v, i) => {
         const t = ((i + 0.5) / list.length) * dur;
+        if (t < offset - dur / list.length || t > offset + span + dur / list.length) return;
         const inside = t >= range.start && t <= range.end;
         const bh = Math.max(3, (v / 100) * (h - 14));
         g.fillStyle = inside ? accent : soft;
         g.globalAlpha = inside ? 1 : 0.35;
-        g.fillRect(i * bw + 0.5, (h - bh) / 2, Math.max(1, bw - 1), bh);
+        g.fillRect(i * bw - offset / span * w + 0.5, (h - bh) / 2, Math.max(1, bw - 1), bh);
       });
       // hatch the parts that will be skipped
       g.globalAlpha = 0.25;
@@ -146,86 +171,59 @@ export function TrimSheet({
         }
         g.restore();
       };
-      hatch(0, (range.start / dur) * w);
-      hatch((range.end / dur) * w, w);
+      hatch(0, Math.min(w, ((range.start - offset) / span) * w));
+      hatch(Math.max(0, ((range.end - offset) / span) * w), w);
       g.globalAlpha = 1;
     };
     draw();
     addEventListener("resize", draw);
     return () => removeEventListener("resize", draw);
-  }, [peaks, range, dur]);
+  }, [peaks, range, dur, zoom, detail, offset, span]);
 
-  const set = (key: "start" | "end", value: number) =>
-    setRange((r) => {
-      const next = { ...r, [key]: Math.round(value * 10) / 10 };
-      if (key === "start")
-        next.start = Math.max(0, Math.min(next.start, r.end - MIN_LENGTH));
-      else next.end = Math.min(dur, Math.max(next.end, r.start + MIN_LENGTH));
-      return next;
-    });
-  const toSeconds = (clientX: number) => {
-    const r = wave.current!.getBoundingClientRect();
-    return Math.min(dur, Math.max(0, ((clientX - r.left) / r.width) * dur));
+  const adjust = (key: "start" | "end", value: number, remember = true) => {
+    if (remember) setPrevious(range);
+    const rounded = Math.round(value * 10) / 10;
+    setRange((r) => ({
+      ...r,
+      [key]: key === "start"
+        ? Math.max(0, Math.min(rounded, r.end - MIN_LENGTH))
+        : Math.min(dur, Math.max(rounded, r.start + MIN_LENGTH)),
+    }));
   };
-  const drag = (key: "start" | "end") => (e: React.PointerEvent) => {
-    e.stopPropagation();
-    const el = e.currentTarget as HTMLElement;
-    el.setPointerCapture(e.pointerId);
-    const move = (ev: PointerEvent) => set(key, toSeconds(ev.clientX));
-    const up = () => {
-      el.removeEventListener("pointermove", move);
-      el.removeEventListener("pointerup", up);
-      el.removeEventListener("pointercancel", up);
-    };
-    el.addEventListener("pointermove", move);
-    el.addEventListener("pointerup", up);
-    el.addEventListener("pointercancel", up);
-  };
-  // Thin playhead between the handles: drag to move the playback position.
   const [scrub, setScrub] = useState<number | null>(null);
   const head = scrub ?? (isCurrent ? position : range.start);
-  // Cleanup of the previous drop's hold; a new drag cancels it so it cannot clear the scrub mid-drag.
-  const holdCancel = useRef<(() => void) | undefined>(undefined);
-  useEffect(() => () => holdCancel.current?.(), []);
-  const dragHead = (e: React.PointerEvent) => {
+  const drag = (key: "start" | "end" | "head") => (e: React.PointerEvent<HTMLElement>) => {
     e.stopPropagation();
-    holdCancel.current?.();
-    const el = e.currentTarget as HTMLElement;
-    el.setPointerCapture(e.pointerId);
-    let last = toSeconds(e.clientX);
-    setScrub(last);
-    const move = (ev: PointerEvent) => {
-      last = toSeconds(ev.clientX);
-      setScrub(last);
-      if (isCurrent) onSeek(last); // live scrubbing while it plays
-    };
-    const up = () => {
-      el.removeEventListener("pointermove", move);
-      el.removeEventListener("pointerup", up);
-      el.removeEventListener("pointercancel", up);
-      if (isCurrent) onSeek(last);
-      else onPlayFrom(last); // not playing yet: start this track from there
-      // Keep showing the dropped spot until the element has really moved (or a moment passed).
-      const a = audio.current;
-      if (!a) return setScrub(null);
-      const cancel = () => {
-        clearTimeout(t);
-        a.removeEventListener("seeked", done);
-        a.removeEventListener("loadedmetadata", done);
-        if (holdCancel.current === cancel) holdCancel.current = undefined;
-      };
-      const done = () => {
-        cancel();
-        setScrub(null);
-      };
-      const t = setTimeout(done, 1500);
-      holdCancel.current = cancel;
-      a.addEventListener("seeked", done);
-      a.addEventListener("loadedmetadata", done);
-    };
-    el.addEventListener("pointermove", move);
-    el.addEventListener("pointerup", up);
-    el.addEventListener("pointercancel", up);
+    const rect = wave.current!.getBoundingClientRect();
+    let target = key;
+    // Overlapping touch targets still select the nearest visible line.
+    if (!(e.target as HTMLElement).closest(".trim-knob")) {
+      const at = offset + ((e.clientX - rect.left) / rect.width) * span;
+      const distance = (t: number) => Math.abs(t - at);
+      const boundary = distance(range.start) <= distance(range.end) ? "start" : "end";
+      target = distance(head) < distance(range[boundary]) ? "head" : boundary;
+    }
+    const initial = target === "head" ? head : range[target];
+    dragTime(e, rect.width, dur, initial, (v, fine) => {
+      if (fine) {
+        const width = Math.min(dur, 20);
+        const pointer = (e.clientX - rect.left) / rect.width + (v - initial) / width;
+        const anchorFraction = Math.min(0.96, Math.max(0.04, pointer));
+        setZoom(Math.max(0, Math.min(dur - width, v - anchorFraction * width)));
+      }
+      if (target === "head") setScrub(v);
+      else adjust(target, v, false);
+    }, (v) => {
+      setZoom(null);
+      setScrub(null);
+      if (v === null) return setRange(range);
+      if (target !== "head") {
+        if (v !== initial) setPrevious(range);
+        return;
+      }
+      if (isCurrent) onSeek(v);
+      else onPlayFrom(v);
+    }, rect.left);
   };
   const headKey = (e: React.KeyboardEvent) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
@@ -240,13 +238,18 @@ export function TrimSheet({
   const keyMove = (key: "start" | "end") => (e: React.KeyboardEvent) => {
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
-    set(key, range[key] + (e.key === "ArrowLeft" ? -1 : 1));
+    adjust(key, range[key] + (e.key === "ArrowLeft" ? -1 : 1));
   };
-  const pct = (s: number) => `${dur ? (s / dur) * 100 : 0}%`;
-  const whole = range.start <= 0.05 && range.end >= dur - 0.5;
+  const pct = (s: number) => `${Math.max(0, Math.min(1, (s - offset) / span)) * 100}%`;
+  const whole = range.start <= 0.05 && range.end >= dur - 0.05;
+  const labelShift = (t: number) => {
+    const ratio = (t - offset) / span;
+    return ratio < 0.07 ? 16 : ratio > 0.93 ? -16 : 0;
+  };
+  const crowded = (range.end - range.start) / span < 0.2;
 
   return (
-    <div className="modal-backdrop trim-backdrop" onClick={onClose}>
+    <div className="modal-backdrop trim-backdrop" onClick={close}>
       <section
         className="dialog trim-sheet"
         role="dialog"
@@ -261,7 +264,7 @@ export function TrimSheet({
             className="icon"
             type="button"
             aria-label="닫기"
-            onClick={onClose}
+            onClick={close}
           >
             <X />
           </button>
@@ -285,7 +288,11 @@ export function TrimSheet({
             <div
               className="trim-wave"
               ref={wave}
-              onPointerDown={(e) => isCurrent && onSeek(toSeconds(e.clientX))}
+              onPointerDown={(e) => {
+                if (!isCurrent || !e.isPrimary) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                onSeek(Math.max(0, Math.min(dur, (e.clientX - rect.left) / rect.width * dur)));
+              }}
             >
               <canvas ref={canvas} aria-hidden="true" />
               {/* Playhead: line through the waveform, knob above it so it never sits under a range handle. */}
@@ -293,7 +300,8 @@ export function TrimSheet({
                 className={
                   "trim-playhead" + (scrub !== null ? " dragging" : "")
                 }
-                style={{ left: pct(head) }}
+                style={{ left: pct(head), visibility: head < offset || head > offset + span ? "hidden" : undefined }}
+                onPointerDown={drag("head")}
               >
                 <span
                   className="trim-knob"
@@ -301,37 +309,38 @@ export function TrimSheet({
                   tabIndex={0}
                   aria-label="재생 위치"
                   aria-valuemin={0}
-                  aria-valuemax={Math.round(dur)}
-                  aria-valuenow={Math.round(head)}
+                  aria-valuemax={dur}
+                  aria-valuenow={head}
                   aria-valuetext={fmt(head)}
-                  onPointerDown={dragHead}
                   onKeyDown={headKey}
                 />
-                <span className="trim-time">{fmt(head)}</span>
+                <span className="trim-time" style={{ marginLeft: labelShift(head) }}>{fmt(head)}</span>
               </span>
               {(["start", "end"] as const).map((key) => (
                 <span
                   key={key}
                   className="trim-handle"
-                  style={{ left: pct(range[key]) }}
+                  style={{ left: pct(range[key]), visibility: range[key] < offset || range[key] > offset + span ? "hidden" : undefined }}
                   role="slider"
                   tabIndex={0}
                   aria-label={key === "start" ? "시작" : "끝"}
                   aria-valuemin={0}
-                  aria-valuemax={Math.round(dur)}
-                  aria-valuenow={Math.round(range[key])}
+                  aria-valuemax={dur}
+                  aria-valuenow={range[key]}
                   aria-valuetext={fmt(range[key])}
                   onPointerDown={drag(key)}
                   onKeyDown={keyMove(key)}
                 >
-                  <span>{fmt(range[key])}</span>
+                  <span style={{ marginLeft: labelShift(range[key]), transform: crowded
+                    ? (key === "start" ? "translateY(-28px)" : undefined)
+                    : undefined }}>{fmt(range[key])}</span>
                 </span>
               ))}
             </div>
             <div className="trim-scale">
-              <span>0:00</span>
-              <span>{fmt(dur / 2)}</span>
-              <span>{fmt(dur)}</span>
+              <span>{fmt(offset)}</span>
+              <span>{zoom === null ? "길게 눌러 확대" : "정밀 조절"}</span>
+              <span>{fmt(offset + span)}</span>
             </div>
             {peaksState === "busy" && (
               <p className="trim-note">파형을 그리는 중…</p>
@@ -351,6 +360,15 @@ export function TrimSheet({
             </div>
 
             <div className="trim-actions">
+              <button type="button" className="chip-button" onClick={() => {
+                if (isCurrent && playing) pause();
+                else onPlayFrom(isCurrent && position >= range.start && position < range.end ? position : range.start);
+              }}>{isCurrent && playing ? "일시정지" : "재생"}</button>
+              <button type="button" className="chip-button" aria-pressed={loop}
+                onClick={() => {
+                  setLoop(!loop);
+                  if (!loop) onPlayFrom(range.start);
+                }}>구간 반복 {loop ? "켜짐" : "꺼짐"}</button>
               <button
                 type="button"
                 className="chip-button"
@@ -369,7 +387,7 @@ export function TrimSheet({
                 type="button"
                 className="chip-button strong"
                 disabled={!isCurrent}
-                onClick={() => set("start", position)}
+                onClick={() => adjust("start", position)}
               >
                 여기서 시작
               </button>
@@ -377,7 +395,7 @@ export function TrimSheet({
                 type="button"
                 className="chip-button strong"
                 disabled={!isCurrent}
-                onClick={() => set("end", position)}
+                onClick={() => adjust("end", position)}
               >
                 여기서 끝
               </button>
@@ -392,21 +410,21 @@ export function TrimSheet({
               {(["start", "end"] as const).map((key) => (
                 <div key={key}>
                   <span>{key === "start" ? "시작" : "끝"}</span>
-                  {[-5, -1].map((d) => (
+                  {[-5, -1, -0.1].map((d) => (
                     <button
                       key={d}
                       type="button"
-                      onClick={() => set(key, range[key] + d)}
+                      onClick={() => adjust(key, range[key] + d)}
                     >
                       {d}초
                     </button>
                   ))}
                   <output>{fmt(range[key])}</output>
-                  {[1, 5].map((d) => (
+                  {[0.1, 1, 5].map((d) => (
                     <button
                       key={d}
                       type="button"
-                      onClick={() => set(key, range[key] + d)}
+                      onClick={() => adjust(key, range[key] + d)}
                     >
                       +{d}초
                     </button>
@@ -426,10 +444,18 @@ export function TrimSheet({
           <button
             type="button"
             className="text-button"
-            onClick={() => setRange({ start: 0, end: dur })}
+            onClick={() => {
+              setPrevious(range);
+              setRange({ start: 0, end: dur });
+            }}
           >
             원래대로
           </button>
+          <button type="button" className="text-button" disabled={!previous}
+            onClick={() => {
+              if (previous) setRange(previous);
+              setPrevious(undefined);
+            }}>되돌리기</button>
           <button
             type="button"
             className="primary"

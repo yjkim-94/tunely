@@ -50,6 +50,77 @@ export function useAudioPosition(
   return [pos, setPos];
 }
 
+export function preciseTime(seconds: number) {
+  const ticks = Math.round(Math.max(0, seconds) * 10);
+  return fmt(ticks / 10) + "." + (ticks % 10);
+}
+
+// Keep the time under the finger fixed when switching to the fine scale.
+export function dragTime(
+  e: React.PointerEvent<HTMLElement>,
+  width: number,
+  duration: number,
+  initial: number,
+  move: (value: number, fine: boolean) => void,
+  finish: (value: number | null) => void,
+  waveLeft?: number,
+) {
+  if (!e.isPrimary || e.button !== 0 || !duration || !width) return;
+  e.preventDefault();
+  const target = e.currentTarget;
+  const id = e.pointerId;
+  target.setPointerCapture(id);
+  let anchor = e.clientX;
+  let x = anchor;
+  let origin = initial;
+  let value = initial;
+  let fine = false;
+  const update = () => {
+    const span = fine ? Math.min(20, duration) : duration;
+    value = Math.max(0, Math.min(duration, origin + (x - anchor) * span / width));
+    move(value, fine);
+  };
+  let edgeTimer: number | undefined;
+  const timer = window.setTimeout(() => {
+    if (!target.isConnected) return;
+    fine = true;
+    anchor = x;
+    origin = value;
+    update();
+  }, 500);
+  const change = (ev: PointerEvent) => {
+    if (ev.pointerId !== id) return;
+    x = ev.clientX;
+    if (Math.abs(x - anchor) > 4) clearTimeout(timer);
+    update();
+    if (!fine || waveLeft === undefined) return;
+    clearInterval(edgeTimer);
+    const side = x < waveLeft + 12 ? -1 : x > waveLeft + width - 12 ? 1 : 0;
+    if (side) edgeTimer = window.setInterval(() => {
+      if (!target.isConnected || value === (side < 0 ? 0 : duration)) {
+        clearInterval(edgeTimer);
+        return;
+      }
+      origin += side * 0.1;
+      update();
+    }, 50);
+  };
+  const stop = (ev: PointerEvent) => {
+    if (ev.pointerId !== id) return;
+    clearTimeout(timer);
+    clearInterval(edgeTimer);
+    target.removeEventListener("pointermove", change);
+    target.removeEventListener("pointerup", stop);
+    target.removeEventListener("pointercancel", stop);
+    target.removeEventListener("lostpointercapture", stop);
+    finish(ev.type === "pointerup" && target.isConnected ? value : null);
+  };
+  target.addEventListener("pointermove", change);
+  target.addEventListener("pointerup", stop);
+  target.addEventListener("pointercancel", stop);
+  target.addEventListener("lostpointercapture", stop);
+}
+
 /** Time labels + range input shared by the mini and the full player. */
 export function SeekBar({
   audio,
@@ -70,11 +141,22 @@ export function SeekBar({
   onSeek: (v: number) => void;
 }) {
   const [pos, setPos] = useAudioPosition(audio, idle);
-  const at = Math.min(length, Math.max(0, pos - start));
+  const [preview, setPreview] = useState<number | null>(null);
+  const [fine, setFine] = useState(false);
+  const at = preview ?? Math.min(length, Math.max(0, pos - start));
+  const seek = (value: number) => {
+    onSeek(value);
+    setPos(start + value);
+  };
   return (
     <div className="seek">
       <span className="seek-cur">{fmt(at)}</span>
       <div className="seek-bar">
+        {preview !== null && (
+          <output className="seek-preview">
+            {fine ? "정밀 " : ""}{preciseTime(at)}
+          </output>
+        )}
         <span
           className="seek-fill"
           aria-hidden="true"
@@ -91,10 +173,24 @@ export function SeekBar({
           max={length || 1}
           step="0.1"
           value={at}
+          onPointerDown={(e) => {
+            const rect = e.currentTarget.getBoundingClientRect();
+            const x = e.clientX - rect.left;
+            const thumb = rect.width * at / length;
+            const initial = Math.abs(x - thumb) < 16 ? at :
+              Math.min(length, Math.max(0, length * x / rect.width));
+            dragTime(e, rect.width, length, initial, (v, zoom) => {
+              setFine(zoom);
+              setPreview(v);
+            }, (v) => {
+              setPreview(null);
+              setFine(false);
+              if (v !== null) seek(v);
+            });
+            if (e.isPrimary && e.button === 0 && length) setPreview(initial);
+          }}
           onChange={(e) => {
-            const v = Number(e.target.value);
-            onSeek(v);
-            setPos(start + v);
+            if (preview === null) seek(Number(e.target.value));
           }}
         />
       </div>
