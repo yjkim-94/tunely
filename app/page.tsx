@@ -83,7 +83,7 @@ import {
   syncStatus,
 } from "./sync";
 import { Cover } from "./cover";
-import { flushPlaylog, plog, setPlaylogPoster } from "./playlog";
+import { flushPlaylog, INSTANCE, plog, setPlaylogPoster } from "./playlog";
 import { TrimSheet } from "./trim";
 import { SeekBar, preciseTime, useAudioPosition } from "./seekbar";
 import { PullToRefresh } from "./pull";
@@ -1127,10 +1127,30 @@ export default function Home() {
   };
   const runPrefetchRef = useRef(runPrefetch);
   runPrefetchRef.current = runPrefetch;
-  const armPrefetch = (delay = 5000) => {
+  const armPrefetch = (delay = 1500) => {
     clearTimeout(pfTimer.current);
     pfTimer.current = setTimeout(() => void runPrefetchRef.current(), delay);
   };
+  // One playing instance: iOS can start a second copy of the app while the first keeps
+  // playing in the background (two songs at once, a lock screen that shows the other copy's
+  // state). A newly started copy says hello; any older copy stops its audio.
+  useEffect(() => {
+    if (!("BroadcastChannel" in window)) return;
+    const ch = new BroadcastChannel("tunely-instance");
+    ch.onmessage = (m: MessageEvent) => {
+      const d = m.data as { t?: string; id?: string };
+      if (d?.t !== "hello" || d.id === INSTANCE) return;
+      const wasPlaying = [elA.current, elB.current].some((el) => el && !el.paused);
+      plog("instance-yield", { to: d.id, playing: wasPlaying ? 1 : 0 });
+      playOnLoad.current = false;
+      stopStall();
+      for (const el of [elA.current, elB.current]) el?.pause();
+    };
+    plog("instance-start", {});
+    ch.postMessage({ t: "hello", id: INSTANCE });
+    return () => ch.close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   // Queue / repeat / song changed: drop a prefetched copy that is no longer the next song.
   const nextPlanId = (() => {
     const ids = queue.filter((id) => tracks.some((t) => t.id === id));
