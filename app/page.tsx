@@ -998,6 +998,7 @@ export default function Home() {
         if (blobUrl.current) URL.revokeObjectURL(blobUrl.current);
         blobUrl.current = URL.createObjectURL(blob);
         curMem.current = mem ? { id: current.id, blob } : undefined;
+        a.muted = false;
         a.src = blobUrl.current;
         srcFor.current = current.id;
         a.playbackRate = savedRef.current.speed;
@@ -1098,6 +1099,7 @@ export default function Home() {
     el.muted = true;
     const p = el.play();
     el.pause();
+    el.muted = false;
     p?.catch(() => {});
   };
   /** Put the prefetched next song on the spare element and let it load (paused). */
@@ -1107,8 +1109,9 @@ export default function Home() {
     dropSpare();
     const url = URL.createObjectURL(blob);
     spareFor.current = { id, url };
-    // Exclude the standby element from WebKit's Now Playing candidates.
-    el.muted = true;
+    // Not muted (#40 muted it): on a locked screen an element that was muted while it
+    // loaded could start after the handoff with its time running but no sound (12-19).
+    el.muted = false;
     el.preload = "auto";
     el.src = url;
     el.load();
@@ -1481,7 +1484,6 @@ export default function Home() {
         rs: sp.readyState,
       });
       if (!a.paused) a.pause();
-      a.muted = true;
       const old = blobUrl.current;
       blobUrl.current = url;
       audio.current = sp;
