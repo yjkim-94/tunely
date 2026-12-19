@@ -1429,6 +1429,34 @@ export default function Home() {
    * alive only while its audio plays; the normal path (state -> effect -> load -> play) leaves a
    * gap in which the page can be suspended, so the next song never starts.
    */
+  /**
+   * Logs (12-18, 12-19) showed handoffs on a locked screen that fire `playing` while
+   * currentTime stays at 0 and nothing is heard (no waiting/stalled, so the stall watchdog
+   * never runs). Check that time moves; if not, pause and play again, at most twice.
+   */
+  const watchHandoffProgress = (el: HTMLAudioElement, url: string, id: string) => {
+    const start = el.currentTime;
+    let tries = 0;
+    const check = () => {
+      if (audio.current !== el || blobUrl.current !== url || el.paused) return;
+      if (el.currentTime - start > 0.3) return; // it is playing
+      tries++;
+      plog("handoff-stuck", {
+        id,
+        n: tries,
+        at: Math.round(el.currentTime * 10) / 10,
+        rs: el.readyState,
+        muted: el.muted ? 1 : 0,
+        vol: el.volume,
+      });
+      if (tries > 2) return;
+      el.muted = false;
+      el.pause();
+      void el.play().catch(() => {});
+      setTimeout(check, 2500);
+    };
+    setTimeout(check, 2500);
+  };
   const handOff = (a: HTMLAudioElement, t: Meta, blob: Blob) => {
     prefetched.current = undefined;
     const sp = spareEl();
@@ -1498,6 +1526,7 @@ export default function Home() {
       stallRetries.current = 0;
       stallWatch.current = true;
       armStall();
+      watchHandoffProgress(sp, url, t.id);
       posRef.current = 0;
       setCurrent(t);
       return;
