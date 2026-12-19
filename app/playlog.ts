@@ -7,6 +7,8 @@ const KEY = "tunely-playlog";
 const MAX = 400;
 type Entry = { t: number; e: string; h: 0 | 1; [k: string]: unknown };
 
+/** Short id of this page instance: two instances of the app can be alive at once on iOS. */
+export const INSTANCE = Math.random().toString(36).slice(2, 6);
 let poster: ((events: Entry[]) => Promise<unknown>) | undefined;
 let sending = false;
 
@@ -26,7 +28,7 @@ function save(d: { list: Entry[]; sent: number }) {
 /** Record one event; `h` = page hidden (screen locked or app in background). */
 export function plog(e: string, data: Record<string, unknown> = {}) {
   const d = load();
-  d.list.push({ t: Date.now(), e, h: document.hidden ? 1 : 0, ...data });
+  d.list.push({ t: Date.now(), e, h: document.hidden ? 1 : 0, i: INSTANCE, ...data });
   if (d.list.length > MAX) {
     const drop = d.list.length - MAX;
     d.list = d.list.slice(drop);
