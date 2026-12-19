@@ -1096,10 +1096,9 @@ export default function Home() {
     const el = spareEl();
     if (!el || unlocked.current.has(el)) return;
     unlocked.current.add(el);
-    el.muted = true;
+    el.muted = true; // stays muted while it is the spare (see armSpare)
     const p = el.play();
     el.pause();
-    el.muted = false;
     p?.catch(() => {});
   };
   /** Put the prefetched next song on the spare element and let it load (paused). */
@@ -1109,9 +1108,9 @@ export default function Home() {
     dropSpare();
     const url = URL.createObjectURL(blob);
     spareFor.current = { id, url };
-    // Not muted (#40 muted it): on a locked screen an element that was muted while it
-    // loaded could start after the handoff with its time running but no sound (12-19).
-    el.muted = false;
+    // Muted while it is the spare: iOS shows the play state of an unmuted element that
+    // has played (unlockSpare) on the lock screen, i.e. a paused ▶. handOff unmutes it.
+    el.muted = true;
     el.preload = "auto";
     el.src = url;
     el.load();
@@ -1453,32 +1452,22 @@ export default function Home() {
    * gap in which the page can be suspended, so the next song never starts.
    */
   /**
-   * Logs (12-18, 12-19) showed handoffs on a locked screen that fire `playing` while
-   * currentTime stays at 0 and nothing is heard (no waiting/stalled, so the stall watchdog
-   * never runs). Check that time moves; if not, pause and play again, at most twice.
+   * Diagnostics only (no retry: the #48 pause/play retry never helped and its pause
+   * turned the lock screen to paused). Log whether time moved 2 s after a handoff.
    */
-  const watchHandoffProgress = (el: HTMLAudioElement, url: string, id: string) => {
+  const checkHandoff = (el: HTMLAudioElement, url: string, id: string, t0: number) => {
     const start = el.currentTime;
-    let tries = 0;
-    const check = () => {
+    setTimeout(() => {
       if (audio.current !== el || blobUrl.current !== url || el.paused) return;
-      if (el.currentTime - start > 0.3) return; // it is playing
-      tries++;
+      if (el.currentTime - start > 0.3) return;
       plog("handoff-stuck", {
         id,
-        n: tries,
         at: Math.round(el.currentTime * 10) / 10,
         rs: el.readyState,
         muted: el.muted ? 1 : 0,
-        vol: el.volume,
+        ms: Date.now() - t0,
       });
-      if (tries > 2) return;
-      el.muted = false;
-      el.pause();
-      void el.play().catch(() => {});
-      setTimeout(check, 2500);
-    };
-    setTimeout(check, 2500);
+    }, 2000);
   };
   const handOff = (a: HTMLAudioElement, t: Meta, blob: Blob) => {
     prefetched.current = undefined;
@@ -1502,8 +1491,10 @@ export default function Home() {
         to: t.id,
         spare: 1,
         rs: sp.readyState,
+        early: a.ended ? 0 : 1,
       });
-      if (!a.paused) a.pause();
+      // The old element keeps playing until the spare does: with no element playing,
+      // a hidden page loses its audio session and the new one plays silently.
       const old = blobUrl.current;
       blobUrl.current = url;
       audio.current = sp;
@@ -1529,6 +1520,7 @@ export default function Home() {
         if (sp.currentTime > 0 && !r.trimmed) sp.currentTime = 0;
         applyMeta();
       } else sp.addEventListener("loadedmetadata", applyMeta, { once: true });
+      const t0 = Date.now();
       void sp.play().catch((e: unknown) => {
         const err = e as { name?: string; message?: string };
         if (err?.name === "AbortError") return;
@@ -1541,14 +1533,28 @@ export default function Home() {
         });
         setNotice("재생 버튼을 눌러 주세요.");
       });
-      // Free the old element (its events are ignored now that it is not `audio`).
-      a.removeAttribute("src");
-      a.load();
-      if (old) URL.revokeObjectURL(old);
+      // Free the old element once the new one plays (its events are ignored now that it
+      // is not `audio`). Skip if it was re-armed as the spare in the meantime.
+      let freed = false;
+      const freeOld = () => {
+        if (freed) return;
+        freed = true;
+        clearTimeout(freeTimer);
+        sp.removeEventListener("playing", freeOld);
+        if (audio.current === a) return;
+        if (!old || a.src === old) {
+          if (!a.paused) a.pause();
+          a.removeAttribute("src");
+          a.load();
+        }
+        if (old) URL.revokeObjectURL(old);
+      };
+      const freeTimer = setTimeout(freeOld, 2000);
+      sp.addEventListener("playing", freeOld, { once: true });
       stallRetries.current = 0;
       stallWatch.current = true;
       armStall();
-      watchHandoffProgress(sp, url, t.id);
+      checkHandoff(sp, url, t.id, t0);
       posRef.current = 0;
       setCurrent(t);
       return;
@@ -3153,6 +3159,43 @@ export default function Home() {
         Math.max(0, left * 1000 - 20),
       );
   };
+  /**
+   * Natural end with the next song armed on the spare: switch ~0.3 s before the end, while
+   * this element still plays. At `ended` no element is playing, and a hidden page can lose
+   * its audio session before the spare starts (silent handoffs, 12-18/12-19). `ended`
+   * stays the fallback.
+   */
+  const earlyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(earlyTimer.current), []);
+  const armEarlyHandoff = (a: HTMLAudioElement) => {
+    clearTimeout(earlyTimer.current);
+    const ok = () =>
+      audio.current === a &&
+      !a.paused &&
+      !a.ended &&
+      srcFor.current === current?.id &&
+      !enforceRef.current.enforce &&
+      !editingTrim &&
+      repeat !== "one" &&
+      sleepRef.current?.mode !== "track" &&
+      !!spareFor.current &&
+      prefetched.current?.id === spareFor.current.id &&
+      nextIdRef.current() === spareFor.current.id;
+    if (!ok() || !Number.isFinite(a.duration)) return;
+    const left = (a.duration - a.currentTime) / (a.playbackRate || 1);
+    if (left <= 0 || left > 1.5) return;
+    earlyTimer.current = setTimeout(
+      () => {
+        if (!ok()) return;
+        plog("early-end", {
+          id: current?.id,
+          left: Math.round((a.duration - a.currentTime) * 100) / 100,
+        });
+        nextRef.current(1, true);
+      },
+      Math.max(0, (left - 0.3) * 1000),
+    );
+  };
   useEffect(() => {
     if (sleep?.mode !== "time") return;
     const endAt = sleep.endAt;
@@ -3487,7 +3530,10 @@ export default function Home() {
       if (a.readyState < 1 || a.error) return;
       // Right after a handoff, until `current` catches up: not this song's range/position.
       if (srcFor.current !== current?.id) return;
-      if (!checkRange()) armEndTimer(a);
+      if (!checkRange()) {
+        armEndTimer(a);
+        armEarlyHandoff(a);
+      }
       // A range end can switch the source synchronously inside checkRange.
       if (a !== audio.current || srcFor.current !== current?.id) return;
       countPlay(a);
