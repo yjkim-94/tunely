@@ -1681,7 +1681,16 @@ export default function Home() {
       });
       if (!t) return;
       const pf = prefetched.current;
-      if (ended && a && pf && pf.id === t.id && t.id !== current?.id) {
+      // Also for a skip (e.g. the lock screen's next button) when the spare holds that
+      // song: a new source on the playing element waits until the screen is on (14:07, 14:10).
+      const spareReady = delta === 1 && spareFor.current?.id === t.id;
+      if (
+        (ended || spareReady) &&
+        a &&
+        pf &&
+        pf.id === t.id &&
+        t.id !== current?.id
+      ) {
         handOff(a, t, pf.blob);
         return;
       }
@@ -3541,6 +3550,11 @@ export default function Home() {
       notePos(a.currentTime);
       if (Date.now() - lastSave.current > 15000) persistPos();
       syncPosition();
+    },
+    // A seek close to the end (lock screen scrubber) may get no timeupdate before `ended`.
+    onSeeked: () => {
+      const a = audio.current;
+      if (a && srcFor.current === current?.id) armEarlyHandoff(a);
     },
     onEnded: () => {
       const a = audio.current;
