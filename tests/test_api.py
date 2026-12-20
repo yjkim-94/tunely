@@ -1,4 +1,4 @@
-import asyncio, json, os, time, unittest
+import asyncio, hashlib, json, os, time, unittest
 from pathlib import Path
 from unittest.mock import patch
 from argon2 import PasswordHasher
@@ -218,6 +218,14 @@ class SecurityTests(unittest.TestCase):
    self.assertEqual(self.c.post('/api/debug/playback',json={'device':'iPhone','events':[{'t':1,'e':'ended','h':1}]}).status_code,200)
    self.assertEqual(self.c.post('/api/debug/playback',json={'events':[{}]*501}).status_code,422)
   self.assertEqual([c for c in fake.calls if c[0]=='POST'][0][2]['json']['events'][0]['e'],'ended')
+ def test_debug_playback_tags_device(self):
+  # Logs carry a short hash of the device id, never the id itself (it is a backup credential).
+  self.sign_in();fake=FakeSupabase();dev='A'*22
+  with patch('api.index.sb',fake):
+   self.assertEqual(self.c.post('/api/debug/playback',json={'device':'iPhone','events':[]},headers={'X-Device-Id':dev}).status_code,200)
+  row=[c for c in fake.calls if c[:2]==('POST','/rest/v1/playback_logs')][0][2]['json']
+  self.assertEqual(row['device'],'d:'+hashlib.sha256(dev.encode()).hexdigest()[:8]+' iPhone')
+  self.assertNotIn(dev,json.dumps(row))
  def test_agent_requires_token(self):
   with patch('api.index.sb',FakeSupabase()):
    self.assertEqual(self.c.post('/api/agent/claim').status_code,401)
