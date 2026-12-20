@@ -775,7 +775,9 @@ class PlaybackLog(BaseModel):
         return out
 
 @app.post('/api/debug/playback')
-async def debug_playback(body:PlaybackLog,token=Depends(auth)):
+async def debug_playback(body:PlaybackLog,token=Depends(auth),dev=Depends(device)):
     rate('playlog:'+token,30)
-    await sb('POST','/rest/v1/playback_logs',json={'device':body.device,'events':body.events})
+    # Tell phones apart by a short hash: the id itself is a backup credential and must not reach logs.
+    tag=f"d:{hashlib.sha256(dev.encode()).hexdigest()[:8]} " if dev else ''
+    await sb('POST','/rest/v1/playback_logs',json={'device':tag+body.device,'events':body.events})
     return {'ok':True}
