@@ -2,7 +2,7 @@ import sys, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'agent'))
 import json, tempfile
-from pacing import BOT_FAIL_MESSAGE, BOT_PAUSE, bot_check_action, is_bot_check, load_state, safe_thumbnail_url, save_state, storage_full_wait
+from pacing import BOT_FAIL_MESSAGE, BOT_PAUSE, bot_check_action, error_detail, is_bot_check, load_state, safe_thumbnail_url, save_state, storage_full_wait
 
 
 class BotCheckTest(unittest.TestCase):
@@ -22,6 +22,23 @@ class BotCheckTest(unittest.TestCase):
     def test_fail_message_mentions_cookies_file_and_fits_api_limit(self):
         self.assertIn('COOKIES_FILE', BOT_FAIL_MESSAGE)
         self.assertLessEqual(len(BOT_FAIL_MESSAGE), 400)
+
+
+class ErrorDetailTest(unittest.TestCase):
+    def test_reads_detail_from_the_api_answer(self):
+        self.assertEqual(error_detail('{"detail":"서버 저장소(Supabase)에 연결할 수 없어요."}'), '서버 저장소(Supabase)에 연결할 수 없어요.')
+
+    def test_keeps_text_that_is_not_the_api_format(self):
+        self.assertEqual(error_detail('A server error has occurred\n\nFUNCTION_INVOCATION_FAILED\n'), 'A server error has occurred FUNCTION_INVOCATION_FAILED')
+        self.assertEqual(error_detail('[1]'), '[1]')
+
+    def test_empty_body(self):
+        self.assertEqual(error_detail(''), '')
+        self.assertEqual(error_detail(None), '')
+
+    def test_hides_urls_and_control_characters_and_limits_length(self):
+        self.assertEqual(error_detail('{"detail":"bad\\u001b https://x.co/a?token=secret end"}'), 'bad [URL] end')
+        self.assertEqual(len(error_detail('x' * 1000)), 200)
 
 
 class StorageBackoffTest(unittest.TestCase):
