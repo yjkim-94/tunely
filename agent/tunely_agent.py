@@ -10,8 +10,8 @@ from pathlib import Path
 import requests, yt_dlp
 from dotenv import load_dotenv
 from loudness import MAX_MEASURE_SECONDS, compute_gain, parse_ebur128, plan_encode
-from pacing import (BOT_FAIL_MESSAGE, HEARTBEAT_POLL, THUMB_MAX_BYTES, bot_check_action, fail_message,
-                    heartbeat_due, idle_interval, is_bot_check, load_state, retry_delay, safe_thumbnail_url, save_state,
+from pacing import (BOT_FAIL_MESSAGE, HEARTBEAT_POLL, THUMB_MAX_BYTES, bot_check_action, error_detail,
+                    fail_message, heartbeat_due, idle_interval, is_bot_check, load_state, retry_delay, safe_thumbnail_url, save_state,
                     should_retry, storage_full_wait)
 
 HERE = Path(__file__).resolve().parent
@@ -101,12 +101,17 @@ def call(path, body=None, retry=False):
             raise (CancelledAfterRetry if attempt else Cancelled)()
         if status == 507:
             raise StorageFull()
+        detail = error_detail(r.text) if status >= 400 else ''
+        reason = f' · {detail}' if detail else ''
         if retry and should_retry(status) and retry_delay(attempt) is not None:
-            log(f'  서버 오류 {status}, 재시도합니다 ({path.split("/")[-1]})')
+            log(f'  서버 오류 {status}, 재시도합니다 ({path.split("/")[-1]}){reason}')
             time.sleep(retry_delay(attempt))
             attempt += 1
             continue
-        r.raise_for_status()
+        try:
+            r.raise_for_status()
+        except requests.HTTPError as e:
+            raise requests.HTTPError(f'{e}{reason}', response=r) from None
         return r.json()
 
 

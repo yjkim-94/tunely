@@ -5,6 +5,7 @@ HEARTBEAT_POLL = 5            # the heartbeat thread wakes this often
 HEARTBEAT_EVERY = 20          # seconds; the API treats the PC as online for 30 s after the last call
 IDLE_MIN, IDLE_MAX, IDLE_STEP = 5, 15, 2
 ERROR_LIMIT = 400             # the API accepts 500 characters
+DETAIL_LIMIT = 200            # characters of a server error answer shown in the log
 
 
 def retry_delay(attempt):
@@ -15,6 +16,21 @@ def retry_delay(attempt):
 def should_retry(status):
     """Retry connection errors (status None) and 5xx; never 4xx (409 = cancelled, 401 = bad token)."""
     return status is None or status >= 500
+
+
+def error_detail(body):
+    """The reason in an error answer: the API's `detail`, or the start of any other text (e.g. Vercel's own
+    error page). URLs are hidden because signed ones carry upload tokens."""
+    import json, re
+    text = body or ''
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict) and data.get('detail'):
+            text = str(data['detail'])
+    except ValueError:
+        pass
+    text = re.sub(r'https?://\S+', '[URL]', text)
+    return ' '.join(re.sub(r'[\x00-\x1f\x7f]', ' ', text).split())[:DETAIL_LIMIT]
 
 
 def heartbeat_due(since_last_send):
